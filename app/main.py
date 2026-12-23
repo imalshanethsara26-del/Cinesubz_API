@@ -1,5 +1,5 @@
 """
-CineSubz API v6.0 (Master Resilience Edition) — single file.
+CineSubz API v6.1 (Full Trace + JS Context Edition) — single file.
 
   GET /dl?movie=<url>&trace=1&strategy=auto
   GET /trace?movie=<url>
@@ -19,7 +19,6 @@ import base64
 import hashlib
 import hmac
 import html as htmlmod
-import json
 import logging
 import os
 import random
@@ -174,7 +173,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="6.0-master", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="6.1-master-trace", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -715,21 +714,36 @@ async def _try_api_download_data(
     qs = parse_qs(parsed.query)
     code = (qs.get("code") or [None])[0]
     ext = (qs.get("ext") or ["mp4"])[0]
+    origin = site_origin(final_drive)
+
+    candidates: list[str] = []
+    for ep in endpoints[:4]:
+        for c in (ep, urljoin(final_drive, ep.lstrip("/")), urljoin(origin + "/", ep.lstrip("/"))):
+            if c and c not in candidates:
+                candidates.append(c)
+
     payloads = [
         {"url": final_drive, "path": parsed.path, "ext": ext},
         {"file": parsed.path, "code": code},
         {"path": parsed.path},
     ]
-    hdrs = {**_XHR, "Referer": final_drive, "Origin": site_origin(final_drive)}
+    hdrs = {**_XHR, "Referer": final_drive, "Origin": origin}
     probes: list[dict[str, Any]] = []
 
-    for ep in endpoints[:4]:
+    for ep in candidates[:6]:
         for body_json in payloads:
             try:
                 t0 = time.monotonic()
                 r = await http().post(ep, json=body_json, headers=hdrs, timeout=12.0)
                 ms = round((time.monotonic() - t0) * 1000, 1)
-                probes.append({"ep": ep, "status": r.status_code, "bytes": len(r.content), "ms": ms})
+                probes.append({
+                    "ep": ep,
+                    "method": "POST",
+                    "status": r.status_code,
+                    "bytes": len(r.content),
+                    "ms": ms,
+                    "body": r.text[:140],
+                })
                 if r.status_code == 200:
                     urls: list[str] = []
                     try:
@@ -745,7 +759,13 @@ async def _try_api_download_data(
                 probes.append({"ep": ep, "error": str(e)})
         try:
             r = await http().get(ep, params={"url": final_drive}, headers=hdrs, timeout=12.0)
-            probes.append({"ep": ep, "method": "GET", "status": r.status_code, "bytes": len(r.content)})
+            probes.append({
+                "ep": ep,
+                "method": "GET",
+                "status": r.status_code,
+                "bytes": len(r.content),
+                "body": r.text[:140],
+            })
             if r.status_code == 200:
                 urls = _extract_urls_from_payload(r.text)
                 media = [u for u in urls if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare"))]
@@ -757,7 +777,7 @@ async def _try_api_download_data(
             pass
 
     if trace:
-        trace.add("api_download_data_miss", probes=probes[:10])
+        trace.add("api_download_data_miss", probes=probes[:12])
     return None
 
 
@@ -884,6 +904,14 @@ async def resolve_http(
                                     trace.add("decoded_direct_url", blob_index=idx, aes_key=ak, url=url)
                                 return split_extras(url)
 
+    # Inline JS context around download-data / fetch / api for debugging
+    js_ctx = [
+        re.sub(r"\s+", " ", m.group(0))[:450]
+        for m in re.finditer(r".{0,140}(?:download-data|fetch\(|axios).{0,260}", body, re.I | re.S)
+    ][:3]
+    if trace:
+        trace.add("js_context_download_data", matches=js_ctx)
+
     # Tier 2: Discovered /api/download-data probes
     api_endpoints = [u for u in (PROBE_URL_OVERRIDE, *discovered_eps) if u]
     if not api_endpoints:
@@ -902,10 +930,12 @@ async def resolve_http(
     preview = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:220]
     if diag is not None:
         diag["body_preview"] = preview
+        diag["js_context"] = js_ctx
     raise HTTPException(502, {
         "error": "no download payloads (API/JS token required or IP blocked)",
         "preview": preview,
         "discovered_endpoints": discovered_eps[:8],
+        "js_context": js_ctx,
     })
 
 
@@ -1021,7 +1051,7 @@ async def _resolve_cached(
 async def root():
     return {
         "ok": True,
-        "version": "6.0-master",
+        "version": "6.1-master-trace",
         "base": BASE,
         "proxy_enabled": bool(PROXY_URL),
         "browser": BROWSER,
@@ -1033,7 +1063,7 @@ async def root():
 async def health():
     return {
         "ok": True,
-        "version": "6.0-master",
+        "version": "6.1-master-trace",
         "base": BASE,
         "probe_override": PROBE_URL_OVERRIDE or None,
         "proxy_enabled": bool(PROXY_URL),
