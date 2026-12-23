@@ -1,5 +1,5 @@
 """
-CineSubz API v6.3 (Redirect Resolver Edition) — single file.
+CineSubz API v6.4 (R2 Presigned Extractor Edition) — single file.
 
   GET /dl?movie=<url>&trace=1&strategy=auto
   GET /trace?movie=<url>
@@ -82,6 +82,11 @@ _XHR = {
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-origin",
 }
+
+_R2_RE = re.compile(
+    r"""https?://[^\s"'<>\\]+(?:r2\.cloudflarestorage\.com|X-Amz-Signature=|\.(?:mp4|mkv|zip)(?:\?|$))[^\s"'<>\\]*""",
+    re.I,
+)
 
 
 class TraceLog:
@@ -173,7 +178,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="6.3-redirect-resolver", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="6.4-r2-extractor", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -642,17 +647,13 @@ def allowed_drive(url: str) -> bool:
 
 # ---------------------------------------------------------------- master resolvers
 def extract_direct_candidates(body: str) -> list[str]:
-    found = re.findall(
-        r'https?://[^\s"\'<>]+(?:\.mp4|\.mkv|\.zip|\?ext=(?:mp4|mkv|zip)|r2\.dev|cloudflarestorage|csplayer2)[^\s"\'<>]*',
-        body,
-        re.I,
-    )
-    return list(dict.fromkeys(htmlmod.unescape(x) for x in found))
+    found = [htmlmod.unescape(x.replace("\\/", "/")) for x in _R2_RE.findall(body)]
+    return list(dict.fromkeys(found))
 
 
 def discover_js_endpoints(base_url: str, js: str) -> list[str]:
     raw_paths = re.findall(
-        r"""(?:fetch|axios\.(?:post|get)|open)\s*\(\s*["'`]([^"'`\s)]+)["'`]|["'](/[^"'`\s]{3,100}(?:api|dl|get|file|stream|token|probe|resolve|download)[^"'\s]{0,60})["']""",
+        r"""(?:fetch|axios\.(?:post|get)|open)\s*\(\s*["'`]([^"'`\s)]+)["'`]|["'](/[^"'`\s]{3,100}(?:api|dl|get|file|stream|token|probe|resolve|download|r2|presign|copy)[^"'\s]{0,60})["']""",
         js,
         re.I,
     )
@@ -684,67 +685,37 @@ async def discover_from_scripts(base_url: str, body: str, trace: TraceLog | None
     return combined, endpoints
 
 
-def _extract_urls_from_payload(obj: Any) -> list[str]:
-    found: list[str] = []
-    if isinstance(obj, str):
-        for m in re.findall(r'https?://[^\s"\'<>]+', obj):
-            found.append(m)
-        if re.fullmatch(r"[A-Za-z0-9+/=]{24,}", obj.strip()):
-            try:
-                dec = base64.b64decode(obj.strip() + "===").decode("utf-8", "ignore")
-                for m in re.findall(r'https?://[^\s"\'<>]+', dec):
-                    found.append(m)
-            except Exception:  # noqa: BLE001
-                pass
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            found.extend(_extract_urls_from_payload(v))
-    elif isinstance(obj, list):
-        for v in obj:
-            found.extend(_extract_urls_from_payload(v))
-    return list(dict.fromkeys(found))
-
-
-async def _follow_redirect_url(
-    redirect_url: str,
+async def _inspect_ve3_page(
+    landing_url: str,
     referer: str,
     trace: TraceLog | None = None,
-) -> tuple[str, int, str | None]:
-    hdrs = {**_NAV, "Referer": referer}
+) -> dict[str, Any]:
+    """Fetch ve3/csplayer2 landing page and look for embedded or API-backed R2 URLs."""
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(20.0, connect=10.0),
-            follow_redirects=False,
-            http2=True,
-            headers={"User-Agent": UA},
-            proxy=PROXY_URL,
-        ) as cli:
-            cur = redirect_url
-            last_status = 0
-            last_ct = None
-            for hop in range(6):
-                r = await cli.get(cur, headers=hdrs)
-                last_status = r.status_code
-                last_ct = r.headers.get("content-type")
-                loc = r.headers.get("location")
-                if trace:
-                    trace.add(
-                        "redirect_hop",
-                        hop=hop + 1,
-                        url=cur,
-                        status=r.status_code,
-                        location=loc,
-                        content_type=last_ct,
-                    )
-                if loc:
-                    cur = urljoin(cur, loc)
-                    continue
-                return cur, last_status, last_ct
-            return cur, last_status, last_ct
-    except Exception as e:  # noqa: BLE001
-        if trace:
-            trace.add("redirect_hop_error", url=redirect_url, error=str(e))
-        return redirect_url, 0, None
+        body, final_url = await get_text(landing_url, referer=referer, tries=2, trace=trace)
+    except HTTPException:
+        return {"url": landing_url, "r2_urls": []}
+
+    r2_urls = extract_direct_candidates(body)
+    _, eps = await discover_from_scripts(final_url, body, trace=trace)
+    js_ctx = [
+        re.sub(r"\s+", " ", m.group(0))[:450]
+        for m in re.finditer(r".{0,120}(?:r2|presign|copy|download|fetch\(|axios).{0,240}", body, re.I | re.S)
+    ][:4]
+    if trace:
+        trace.add(
+            "ve3_inspect",
+            url=final_url,
+            r2_found=len(r2_urls),
+            endpoints=eps[:8],
+            js_ctx=js_ctx,
+        )
+    return {
+        "url": final_url,
+        "r2_urls": r2_urls,
+        "endpoints": eps,
+        "js_ctx": js_ctx,
+    }
 
 
 async def _try_api_download_data(
@@ -792,15 +763,6 @@ async def _try_api_download_data(
                         full_r = urljoin(origin + "/", redir.strip().lstrip("/")) if redir.startswith("/") else redir.strip()
                         if full_r not in redirects:
                             redirects.append(full_r)
-                    for m in (data.get("mirrors") or data.get("links") or []):
-                        if isinstance(m, str) and m.strip():
-                            full_m = urljoin(origin + "/", m.strip().lstrip("/")) if m.startswith("/") else m.strip()
-                            if full_m not in redirects:
-                                redirects.append(full_m)
-                urls = _extract_urls_from_payload(data if data is not None else r.text)
-                for u in urls:
-                    if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare")) and u not in redirects:
-                        redirects.append(u)
         except Exception as e:  # noqa: BLE001
             if trace:
                 trace.add("api_download_data_err", attempt=attempt + 1, ep=target, error=str(e))
@@ -809,14 +771,19 @@ async def _try_api_download_data(
         return None
 
     primary = redirects[0]
-    resolved_url, hop_status, content_type = await _follow_redirect_url(primary, final_drive, trace=trace)
+    info = await _inspect_ve3_page(primary, final_drive, trace=trace)
+    r2_list = info.get("r2_urls") or []
+
     return {
-        "url": resolved_url,
+        "url": r2_list[0] if r2_list else info["url"],
+        "r2_url": r2_list[0] if r2_list else None,
+        "landing_url": info["url"],
         "redirect_url": primary,
-        "redirect_status": hop_status,
-        "content_type": content_type,
-        "mirrors": redirects[1:],
+        "mirrors": [*r2_list[1:], *redirects[1:]],
         "safe_url": None,
+        "requires_click": not bool(r2_list),
+        "ve3_endpoints": info.get("endpoints", [])[:6],
+        "ve3_js_ctx": info.get("js_ctx", [])[:2],
         **extra_meta,
     }
 
@@ -833,34 +800,15 @@ async def resolve_http(
     blobs = blobs_of(body)
     combined_js, discovered_eps = await discover_from_scripts(final_drive, body, trace=trace)
 
-    hmac_try = hmac_candidates(combined_js)
-    aes_try = aes_candidates(combined_js)
-
-    probe_targets: list[str] = []
-    for u in (PROBE_URL_OVERRIDE, final_drive, *discovered_eps):
-        if u and u not in probe_targets:
-            probe_targets.append(u)
-
     if diag is not None:
         diag.update(
             final_drive=final_drive,
             blobs=len(blobs),
-            hmac_try=hmac_try,
-            aes_try=aes_try,
             direct_hints=direct_hints[:10],
             discovered_endpoints=discovered_eps[:10],
         )
-    if trace:
-        trace.add(
-            "inspect_drive_page",
-            blobs=len(blobs),
-            hmac_candidates=hmac_try,
-            aes_candidates=aes_try,
-            direct_hints=direct_hints[:5],
-            probe_targets=probe_targets[:5],
-        )
 
-    # Tier 1: Path-concatenated /api/download-data (current JS flow)
+    # Tier 1: Path-concatenated /api/download-data -> inspect ve3 landing page for R2 URL
     api_endpoints = [u for u in (PROBE_URL_OVERRIDE, *discovered_eps) if u]
     if not api_endpoints:
         api_endpoints = [urljoin(site_origin(final_drive), "/api/download-data")]
@@ -868,111 +816,17 @@ async def resolve_http(
     if api_hit:
         return api_hit
 
-    # Tier 2: Legacy hex blob + HMAC/AES protobuf
-    if blobs:
-        hdrs = {
-            **_XHR,
-            "Content-Type": "text/plain",
-            "Referer": final_drive,
-            "Origin": site_origin(final_drive),
-        }
-
-        async def post(target_url: str, blob: str, key: str, bits: int = 0x80) -> httpx.Response:
-            t0 = time.monotonic()
-            token = probe(key, bits)
-            resp = await http().post(
-                target_url,
-                content=bytes.fromhex(blob),
-                headers={**hdrs, "X-CS-T": token},
-            )
-            if trace:
-                trace.add(
-                    "probe_post",
-                    url=target_url,
-                    key_masked=f"{key[:3]}***{key[-2:]}",
-                    bits=hex(bits),
-                    status=resp.status_code,
-                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
-                    resp_bytes=len(resp.content),
-                )
-            return resp
-
-        async with _keys_lock:
-            good = first = good_target = None
-            for target_url in probe_targets[:4]:
-                for bits in (0x80, 0x00):
-                    for hk in hmac_try:
-                        r = await post(target_url, blobs[0], hk, bits)
-                        if diag is not None and first is None:
-                            diag.update(first_status=r.status_code, first_body=r.text[:200])
-                        if r.status_code == 200:
-                            good, first, good_target = hk, r, target_url
-                            if diag is not None:
-                                diag.update(hmac_ok=hk, bits_ok=bits, target_ok=target_url)
-                            break
-                        if r.status_code == 401:
-                            continue
-                        if r.status_code == 403:
-                            try:
-                                e = r.json()
-                            except Exception:  # noqa: BLE001
-                                e = {}
-                            if e.get("e") == "list":
-                                raise HTTPException(403, "network blocked by origin")
-                            if e.get("e") == "rate":
-                                await asyncio.sleep(min(int(e.get("retryAfter", 10)), 12))
-                            continue
-                        break
-                    if good:
-                        break
-                if good:
-                    break
-
-            if good and first is not None and good_target is not None:
-                _keys["hmac"] = good
-                for idx, blob in enumerate(blobs):
-                    r = first if idx == 0 else await post(good_target, blob, good)
-                    if r.status_code != 200:
-                        continue
-                    async for field in pb_fields(r.content):
-                        try:
-                            inner = unmangle(field.decode())
-                        except Exception:  # noqa: BLE001
-                            continue
-                        for ak in aes_try:
-                            try:
-                                url = base64.b64decode(aes_decrypt(inner, ak)).decode()
-                            except Exception:  # noqa: BLE001
-                                continue
-                            if url.startswith("http"):
-                                _keys["aes"] = ak
-                                if trace:
-                                    trace.add("decoded_direct_url", blob_index=idx, aes_key=ak, url=url)
-                                return split_extras(url)
-
-    js_ctx = [
-        re.sub(r"\s+", " ", m.group(0))[:450]
-        for m in re.finditer(r".{0,140}(?:download-data|fetch\(|axios).{0,260}", body, re.I | re.S)
-    ][:3]
-    if trace:
-        trace.add("js_context_download_data", matches=js_ctx)
-
-    # Tier 3: Direct media hints inside HTML
-    media_hints = [u for u in direct_hints if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev"))]
-    if media_hints:
+    # Tier 2: Direct R2/media hints inside HTML
+    if direct_hints:
         if trace:
-            trace.add("direct_hint_hit", url=media_hints[0])
-        return split_extras(media_hints[0])
+            trace.add("direct_hint_hit", url=direct_hints[0])
+        return {**split_extras(direct_hints[0]), "r2_url": direct_hints[0], "requires_click": False}
 
     preview = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:220]
-    if diag is not None:
-        diag["body_preview"] = preview
-        diag["js_context"] = js_ctx
     raise HTTPException(502, {
-        "error": "no download payloads (API/JS token required or IP blocked)",
+        "error": "no direct R2 link in HTTP response (button click / JS required)",
         "preview": preview,
         "discovered_endpoints": discovered_eps[:8],
-        "js_context": js_ctx,
     })
 
 
@@ -991,38 +845,62 @@ def _browser_sync(drive_url: str) -> dict[str, Any]:
         )
         ctx = b.new_context(user_agent=UA, viewport={"width": 1366, "height": 900}, locale="en-US")
         ctx.add_init_script(
-            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+            "window.__copied=[];"
+            "if(navigator.clipboard){const _w=navigator.clipboard.writeText.bind(navigator.clipboard);"
+            "navigator.clipboard.writeText=t=>{window.__copied.push(t);return _w(t).catch(()=>{});};}"
             "window.__o=[];const _o=window.open;"
             "window.open=function(u,t,f){window.__o.push(u);return _o.call(window,u,t,f)};"
         )
         pg = ctx.new_page()
 
-        def on_response(resp):
-            u = resp.url
-            if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "ext=mp4", "ext=mkv")):
+        def on_req(req):
+            u = req.url
+            if "r2.cloudflarestorage.com" in u or "X-Amz-Signature=" in u:
                 captured_urls.append(u)
 
-        pg.on("response", on_response)
+        def on_resp(resp):
+            u = resp.url
+            if any(k in u.lower() for k in ("r2.cloudflarestorage.com", "x-amz-signature=", ".mp4", ".mkv")):
+                captured_urls.append(u)
+
+        pg.on("request", on_req)
+        pg.on("response", on_resp)
         try:
             pg.goto(drive_url, wait_until="domcontentloaded", timeout=45000)
-            for sel in ("button.direct-download", "a[href*='.mp4']", "a[href*='.mkv']", "button"):
-                loc = pg.locator(sel).first
+            pg.wait_for_timeout(1500)
+            for label_re in (
+                r"Direct Download|Copy Download Link|Download",
+                r".*",
+            ):
+                loc = pg.get_by_role("button", name=re.compile(label_re, re.I)).first
                 if loc.count() > 0:
                     try:
                         loc.click(timeout=5000)
-                        break
+                        pg.wait_for_timeout(2500)
                     except Exception:  # noqa: BLE001
                         continue
-            pg.wait_for_timeout(4000)
+            copied = pg.evaluate("window.__copied") or []
             opened = pg.evaluate("window.__o") or []
+            html_hits = _R2_RE.findall(pg.content())
         finally:
             ctx.close()
             b.close()
 
-    urls = [*captured_urls, *opened]
+    r2_all = [
+        u for u in [*captured_urls, *copied, *opened, *html_hits]
+        if isinstance(u, str) and ("r2.cloudflarestorage.com" in u or "X-Amz-Signature=" in u)
+    ]
+    urls = r2_all or [*captured_urls, *copied, *opened, *html_hits]
     if not urls:
-        raise HTTPException(502, "browser got no link")
-    return split_extras(urls[-1])
+        raise HTTPException(502, "browser got no R2 link")
+    chosen = urls[-1]
+    return {
+        "url": chosen,
+        "r2_url": chosen if ("r2.cloudflarestorage.com" in chosen or "X-Amz-Signature=" in chosen) else None,
+        "mirrors": list(dict.fromkeys(urls[:-1])),
+        "safe_url": None,
+        "requires_click": False,
+    }
 
 
 async def _resolve(
@@ -1045,6 +923,14 @@ async def _resolve(
                 if mode == "http"
                 else asyncio.to_thread(_browser_sync, drive_url)
             )
+            # If HTTP only got a landing page and browser is enabled, try browser for R2 link
+            if mode == "http" and not res.get("r2_url") and BROWSER and strategy == "auto":
+                try:
+                    bres = await asyncio.to_thread(_browser_sync, res.get("landing_url") or drive_url)
+                    if bres.get("r2_url"):
+                        return {**bres, "kind": "direct", "via": "browser", "expires_in": DIRECT_TTL, "source_page": drive_url}
+                except Exception:  # noqa: BLE001
+                    pass
             return {
                 **res,
                 "kind": "direct",
@@ -1056,12 +942,10 @@ async def _resolve(
             errors.append(f"{mode}: {e.detail}")
             if trace:
                 trace.add("resolve_error", mode=mode, detail=e.detail)
-            log.warning("%s failed %s -> %s", mode, drive_url, e.detail)
         except Exception as e:  # noqa: BLE001
             errors.append(f"{mode}: {type(e).__name__}: {e}")
             if trace:
                 trace.add("resolve_crash", mode=mode, error=f"{type(e).__name__}: {e}")
-            log.exception("%s crashed", mode)
     raise HTTPException(502, {"errors": errors, "trace": trace.events if trace else []})
 
 
@@ -1086,27 +970,12 @@ async def _resolve_cached(
 # ---------------------------------------------------------------- endpoints
 @app.get("/")
 async def root():
-    return {
-        "ok": True,
-        "version": "6.3-redirect-resolver",
-        "base": BASE,
-        "proxy_enabled": bool(PROXY_URL),
-        "browser": BROWSER,
-        "endpoints": ["/health", "/latest", "/search", "/movie", "/dl", "/trace", "/download", "/debug"],
-    }
+    return {"ok": True, "version": "6.4-r2-extractor", "base": BASE, "browser": BROWSER}
 
 
 @app.get("/health")
 async def health():
-    return {
-        "ok": True,
-        "version": "6.3-redirect-resolver",
-        "base": BASE,
-        "probe_override": PROBE_URL_OVERRIDE or None,
-        "proxy_enabled": bool(PROXY_URL),
-        "browser": BROWSER,
-        "keys": dict(_keys),
-    }
+    return {"ok": True, "version": "6.4-r2-extractor", "base": BASE, "browser": BROWSER}
 
 
 @app.get("/search")
@@ -1121,10 +990,7 @@ async def search(q: str = Query(..., min_length=2), page: int = 1):
                 raise HTTPException(502, "no nonce")
             n = m.group(1)
             cache.set("nonce", n, 600)
-        r = await http().get(
-            f"{BASE}/wp-json/zetaflix/search/",
-            params={"keyword": cand, "nonce": n},
-        )
+        r = await http().get(f"{BASE}/wp-json/zetaflix/search/", params={"keyword": cand, "nonce": n})
         if r.status_code == 403:
             cache.drop("nonce")
             continue
@@ -1138,13 +1004,7 @@ async def search(q: str = Query(..., min_length=2), page: int = 1):
             continue
         items = parse_search(data, q)
         if items:
-            return {
-                "query": q,
-                "matched_query": cand,
-                "page": page,
-                "count": len(items),
-                "results": items,
-            }
+            return {"query": q, "matched_query": cand, "page": page, "count": len(items), "results": items}
     if last.startswith("search failed"):
         raise HTTPException(502, last)
     return {"query": q, "page": page, "count": 0, "results": []}
@@ -1165,16 +1025,12 @@ async def movie(url: str, deep: bool = False):
     body, final_url = await get_text(url, trace=tlog)
     details = movie_details(final_url, body)
     if deep and not details["links"]:
-        extra_links = await try_wp_ajax_links(final_url, details, trace=tlog)
-        details["links"].extend(extra_links)
+        details["links"].extend(await try_wp_ajax_links(final_url, details, trace=tlog))
     return {**details, "requested_url": url, "trace": tlog.events}
 
 
 @app.get("/trace")
-async def trace_endpoint(
-    movie: str,
-    strategy: str = Query("auto", pattern="^(auto|http|browser)$"),
-):
+async def trace_endpoint(movie: str, strategy: str = Query("auto", pattern="^(auto|http|browser)$")):
     return await dl(movie=movie, quality=None, strategy=strategy, trace=True)
 
 
@@ -1192,24 +1048,14 @@ async def dl(
     body, final_movie = await get_text(movie, trace=tlog)
     details = movie_details(final_movie, body)
     links = [x for x in details["links"] if x.get("zt") or x.get("drive")]
-
     if not links:
-        ajax_links = await try_wp_ajax_links(final_movie, details, trace=tlog)
-        links.extend(ajax_links)
+        links.extend(await try_wp_ajax_links(final_movie, details, trace=tlog))
 
     tg_links = details.get("telegram_links", [])
     if not links:
-        payload: dict[str, Any] = {
-            "status": False,
-            "movie": final_movie,
-            "title": details.get("title"),
-            "post_id": details.get("post_id"),
-            "count": 0,
-            "downloads": [],
-            "fallback_links": tg_links,
-            "telegram_links": tg_links,
-            "debug_snippets": details.get("debug_snippets", []),
-            "reason": "no zt/drive links found in HTML or WP AJAX",
+        payload = {
+            "status": False, "movie": final_movie, "title": details.get("title"),
+            "count": 0, "downloads": [], "fallback_links": tg_links, "telegram_links": tg_links,
         }
         if trace:
             payload["trace"] = tlog.events
@@ -1222,9 +1068,7 @@ async def dl(
     rank = {q: i for i, q in enumerate(QUALITIES)}
     links.sort(key=lambda x: rank.get(x.get("quality") or "", 99))
 
-    downloads: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
-
+    downloads, failed = [], []
     for item in links:
         item_trace = TraceLog()
         target = item.get("zt") or item.get("drive")
@@ -1241,10 +1085,10 @@ async def dl(
                 "size": item.get("size"),
                 "label": item.get("label"),
                 "url": result.get("url"),
-                "redirect_url": result.get("redirect_url"),
-                "content_type": result.get("content_type"),
+                "r2_url": result.get("r2_url"),
+                "landing_url": result.get("landing_url"),
+                "requires_click": result.get("requires_click"),
                 "mirrors": result.get("mirrors", []),
-                "safe_url": result.get("safe_url"),
                 "via": result.get("via"),
                 "expires_in": result.get("expires_in"),
                 "zt_page": target,
@@ -1254,28 +1098,13 @@ async def dl(
                 entry["trace"] = item_trace.events
             downloads.append(entry)
         except HTTPException as e:
-            err = {
-                "quality": item.get("quality"),
-                "zt_page": target,
-                "fallback_url": target,
-                "error": e.detail,
-            }
+            err = {"quality": item.get("quality"), "zt_page": target, "fallback_url": target, "error": e.detail}
             if trace:
                 err["trace"] = item_trace.events
             failed.append(err)
-        except Exception as e:  # noqa: BLE001
-            err = {
-                "quality": item.get("quality"),
-                "zt_page": target,
-                "fallback_url": target,
-                "error": f"{type(e).__name__}: {e}",
-            }
-            if trace:
-                err["trace"] = item_trace.events
-            failed.append(err)
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.3)
 
-    out: dict[str, Any] = {
+    out = {
         "status": bool(downloads),
         "movie": final_movie,
         "title": details.get("title"),
@@ -1314,12 +1143,9 @@ async def download(
     if drive:
         if not allowed_drive(drive):
             raise HTTPException(400, "bad drive url")
-        key = cache_key(drive)
-
-        async def compute() -> dict[str, Any]:
-            return await _resolve(drive, strategy, trace=tlog)
-
-        result, cached = await cache.get_or_compute(key, DIRECT_TTL, compute)
+        result, cached = await cache.get_or_compute(
+            cache_key(drive), DIRECT_TTL, lambda: _resolve(drive, strategy, trace=tlog)
+        )
         out = {**result, "cached": cached}
         if trace:
             out["trace"] = tlog.events
@@ -1338,8 +1164,6 @@ async def debug(drive: str):
         diag["ok"] = True
     except HTTPException as e:
         diag["resolve_error"] = e.detail
-    except Exception as e:  # noqa: BLE001
-        diag["fatal"] = f"{type(e).__name__}: {e}"
     diag["trace"] = tlog.events
     return diag
 
