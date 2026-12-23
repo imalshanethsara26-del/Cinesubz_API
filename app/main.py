@@ -1,12 +1,12 @@
 """
 CineSubz API — එක file එකේ.
 
+  GET /dl?movie=<movie url>          <-- ඒ ෆිල්ම් එකේ හැම quality එකකම අවසාන ලින්ක්
   GET /search?q=ramayana
   GET /latest?page=1
   GET /movie?url=<movie url>
-  GET /dl?movie=<movie url>[&quality=1080p]        <-- කෙළින්ම ලින්ක් එක
   GET /download?movie=|?zt=|?drive=
-  GET /debug?drive=<drive url>                     <-- fail වෙනවා නම් හේතුව
+  GET /debug?drive=<drive url>
 
 Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
 """
@@ -115,9 +115,10 @@ class TTLCache:
 
 
 cache = TTLCache()
+# keys page එකට වෙනස් වෙනවා -> මේක last-resort fallback එකක් විතරයි
 _keys = {
-    "hmac": os.getenv("CINESUBZ_HMAC_KEY", "9VZpSzA"),
-    "aes": os.getenv("CINESUBZ_AES_KEY", "7kcvRxIJpbCiXOKhp3jOxQDWtr"),
+    "hmac": os.getenv("CINESUBZ_HMAC_KEY", "QJUxDTbJL8c4GwGbbgZtz8mV"),
+    "aes": os.getenv("CINESUBZ_AES_KEY", "nhjbd.Zcvrbg"),
 }
 _keys_lock = asyncio.Lock()
 _client: httpx.AsyncClient | None = None
@@ -141,7 +142,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="2.0", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="2.1", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -238,12 +239,26 @@ def probe(key: str, bits: int = 0x80) -> str:
     return msg + "." + hmac.new(key.encode(), msg.encode(), hashlib.sha256).hexdigest()[:20]
 
 
-def key_candidates(js: str) -> list[str]:
-    return list(dict.fromkeys(re.findall(r"'([A-Za-z0-9._]{8,32})'", js)))
+_ALNUM_RE = re.compile(r"'([A-Za-z0-9._]{8,32})'")
+_DOTTED_RE = re.compile(r"^[a-z]{3,12}\.[A-Za-z0-9]{4,16}$")
+_MIXED_RE = re.compile(r"^(?=.*[A-Z])[A-Za-z0-9]{10,26}$")
+_B64LIKE_RE = re.compile(r"^[A-Za-z0-9]{20,30}$")
 
 
 def blobs_of(body: str) -> list[str]:
     return list(dict.fromkeys(re.findall(r"(0a91[0-9a-f]{200,})", body)))
+
+
+def hmac_candidates(js: str) -> list[str]:
+    raw = list(dict.fromkeys(_ALNUM_RE.findall(js)))
+    picked = [x for x in raw if _MIXED_RE.match(x) and not _DOTTED_RE.match(x)]
+    return list(dict.fromkeys([*picked, _keys["hmac"]]))
+
+
+def aes_candidates(js: str) -> list[str]:
+    raw = list(dict.fromkeys(_ALNUM_RE.findall(js)))
+    picked = [x for x in raw if _DOTTED_RE.match(x)]
+    return list(dict.fromkeys([*picked, _keys["aes"]]))
 
 
 def split_extras(url: str) -> dict[str, Any]:
@@ -417,11 +432,15 @@ def allowed_drive(url: str) -> bool:
 async def resolve_http(drive_url: str, diag: dict[str, Any] | None = None) -> dict[str, Any]:
     body = await get_text(drive_url, referer=BASE + "/")
     blobs = blobs_of(body)
-    cands = key_candidates(body)
     if diag is not None:
-        diag.update(blobs=len(blobs), candidates=sorted(cands))
+        diag.update(blobs=len(blobs))
     if not blobs:
         raise HTTPException(502, "no download payloads (page changed or IP blocked)")
+
+    hmac_try = hmac_candidates(body)
+    aes_try = aes_candidates(body)
+    if diag is not None:
+        diag.update(hmac_try=hmac_try, aes_try=aes_try)
 
     origin = "{0.scheme}://{0.netloc}".format(urlparse(drive_url))
     hdrs = {**_XHR, "Content-Type": "text/plain", "Referer": drive_url, "Origin": origin}
@@ -432,16 +451,21 @@ async def resolve_http(drive_url: str, diag: dict[str, Any] | None = None) -> di
 
     async with _keys_lock:
         good = first = None
-        for hk in dict.fromkeys([_keys["hmac"], *cands]):
-            for bits in (0x80, 0x00):
+        denied = 0
+        # 1) හරි HMAC key එකක් හොයනවා (401 = වැරදි key, දිගටම try)
+        for bits in (0x80, 0x00):
+            for hk in hmac_try:
                 r = await post(blobs[0], hk, bits)
                 if diag is not None and first is None:
-                    diag.update(first_status=r.status_code, first_body=r.text[:400])
-                if r.status_code == 401:
-                    raise HTTPException(401, "token expired - retry")
+                    diag.update(first_status=r.status_code, first_body=r.text[:200])
                 if r.status_code == 200:
                     good, first = hk, r
+                    if diag is not None:
+                        diag.update(hmac_ok=hk, bits_ok=bits)
                     break
+                if r.status_code == 401:
+                    denied += 1
+                    continue
                 if r.status_code == 403:
                     try:
                         e = r.json()
@@ -455,11 +479,13 @@ async def resolve_http(drive_url: str, diag: dict[str, Any] | None = None) -> di
                 break
             if good:
                 break
+
         if not good or first is None:
-            raise HTTPException(502, "no valid X-CS-T key")
+            raise HTTPException(
+                401, f"probe rejected ({denied} keys tried) - keys rotated? see /debug")
         _keys["hmac"] = good
 
-    aes_keys = list(dict.fromkeys([_keys["aes"], *cands]))
+    # 2) හැම blob + හැම AES key එකක්ම try
     for idx, blob in enumerate(blobs):
         r = first if idx == 0 else await post(blob, good)
         if r.status_code != 200:
@@ -469,7 +495,7 @@ async def resolve_http(drive_url: str, diag: dict[str, Any] | None = None) -> di
                 inner = unmangle(field.decode())
             except Exception:                                  # noqa: BLE001
                 continue
-            for ak in aes_keys:
+            for ak in aes_try:
                 try:
                     url = base64.b64decode(aes_decrypt(inner, ak)).decode()
                 except Exception:                              # noqa: BLE001
@@ -532,6 +558,15 @@ def cache_key(target: str) -> str:
     return "dl:" + re.sub(r"\W+", "", target)[-32:]
 
 
+async def _resolve_cached(zt: str, strategy: str) -> tuple[dict[str, Any], bool]:
+    key = cache_key(zt)
+
+    async def compute() -> dict[str, Any]:
+        return await _resolve(await zt_to_drive(zt), strategy)
+
+    return await cache.get_or_compute(key, DIRECT_TTL, compute)
+
+
 # ---------------------------------------------------------------- endpoints
 @app.get("/")
 async def root():
@@ -591,45 +626,68 @@ async def movie(url: str):
 
 
 @app.get("/dl")
-async def dl(movie: str, quality: str | None = None,
-             strategy: str = Query("auto", pattern="^(auto|http|browser)$")):
-    """movie url එකක් දුන්නම කෙළින්ම ඩවුන්ලෝඩ් ලින්ක් එක."""
+async def dl(
+    movie: str,
+    quality: str | None = None,
+    strategy: str = Query("auto", pattern="^(auto|http|browser)$"),
+):
+    """movie url එකක් දුන්නම ඒ ෆිල්ම් එකේ හැම quality එකකම අවසාන ලින්ක් එක දෙනවා."""
     if not movie.startswith(BASE + "/"):
         raise HTTPException(400, "movie must be a cinesubz.net url")
 
     details = movie_details(movie, await get_text(movie))
     links = [x for x in details["links"] if x.get("zt")]
     if not links:
-        if details["telegram_links"]:
-            return {"kind": "telegram", "url": details["telegram_links"][0],
-                    "telegram_links": details["telegram_links"]}
         raise HTTPException(404, "no download links on that page")
 
-    want = (quality or "").lower()
-    if want:
-        links.sort(key=lambda x: want not in (x.get("quality") or "").lower())
-    else:
-        rank = {q: i for i, q in enumerate(QUALITIES)}
-        links.sort(key=lambda x: rank.get(x.get("quality") or "", 99))
+    if quality:
+        want = quality.lower()
+        links = [x for x in links if want in (x.get("quality") or "").lower()] or links
 
-    last_err: HTTPException | None = None
+    rank = {q: i for i, q in enumerate(QUALITIES)}
+    links.sort(key=lambda x: rank.get(x.get("quality") or "", 99))
+
+    downloads: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
     for item in links:
-        key = cache_key(item["zt"])
-
-        async def compute(target: str = item["zt"]) -> dict[str, Any]:
-            return await _resolve(await zt_to_drive(target), strategy)
-
         try:
-            result, cached = await cache.get_or_compute(key, DIRECT_TTL, compute)
+            result, cached = await _resolve_cached(item["zt"], strategy)
+            downloads.append({
+                "quality": item.get("quality"),
+                "size": item.get("size"),
+                "label": item.get("label"),
+                "url": result.get("url"),
+                "mirrors": result.get("mirrors", []),
+                "safe_url": result.get("safe_url"),
+                "via": result.get("via"),
+                "expires_in": result.get("expires_in"),
+                "zt_page": item["zt"],
+                "cached": cached,
+            })
         except HTTPException as e:
-            last_err = e
-            continue
-        return {**result, "quality": item.get("quality"), "size": item.get("size"),
-                "label": item.get("label"), "movie": movie, "cached": cached}
+            failed.append({"quality": item.get("quality"), "error": e.detail})
+        except Exception as e:                                 # noqa: BLE001
+            failed.append({"quality": item.get("quality"), "error": f"{type(e).__name__}: {e}"})
+        await asyncio.sleep(0.4)
 
-    if last_err is not None:
-        raise last_err
-    raise HTTPException(502, "all qualities failed")
+    if not downloads:
+        return {
+            "status": False, "movie": movie, "title": details.get("title"),
+            "count": 0, "downloads": [], "failed": failed,
+            "telegram_links": details.get("telegram_links", []),
+        }
+
+    return {
+        "status": True,
+        "movie": movie,
+        "title": details.get("title"),
+        "poster": details.get("poster"),
+        "count": len(downloads),
+        "downloads": downloads,
+        "failed": failed,
+        "telegram_links": details.get("telegram_links", []),
+    }
 
 
 @app.get("/download")
@@ -641,21 +699,19 @@ async def download(zt: str | None = None, drive: str | None = None,
     if zt:
         if not zt.startswith(BASE + "/zt-links/"):
             raise HTTPException(400, "bad zt url")
-        target, direct = zt, None
-    elif drive:
+        result, cached = await _resolve_cached(zt, strategy)
+        return {**result, "cached": cached}
+    if drive:
         if not allowed_drive(drive):
             raise HTTPException(400, "bad drive url")
-        target, direct = drive, drive
-    else:
-        raise HTTPException(400, "give ?movie=, ?zt= or ?drive=")
+        key = cache_key(drive)
 
-    key = cache_key(target)
+        async def compute() -> dict[str, Any]:
+            return await _resolve(drive, strategy)
 
-    async def compute() -> dict[str, Any]:
-        return await _resolve(direct or await zt_to_drive(target), strategy)
-
-    result, cached = await cache.get_or_compute(key, DIRECT_TTL, compute)
-    return {**result, "cached": cached}
+        result, cached = await cache.get_or_compute(key, DIRECT_TTL, compute)
+        return {**result, "cached": cached}
+    raise HTTPException(400, "give ?movie=, ?zt= or ?drive=")
 
 
 @app.get("/debug")
@@ -665,13 +721,10 @@ async def debug(drive: str):
         raise HTTPException(400, "bad drive url")
     diag: dict[str, Any] = {"drive": drive}
     try:
-        r = await http().get(drive, headers={**_NAV, "Referer": BASE + "/"})
-        diag.update(status=r.status_code, cf_ray=r.headers.get("cf-ray"),
-                    html_len=len(r.text), buttons=len(re.findall("direct-download", r.text)))
-        try:
-            diag["resolved"] = await resolve_http(drive, diag)
-        except HTTPException as e:
-            diag["resolve_error"] = e.detail
+        diag["resolved"] = await resolve_http(drive, diag)
+        diag["ok"] = True
+    except HTTPException as e:
+        diag["resolve_error"] = e.detail
     except Exception as e:                                     # noqa: BLE001
         diag["fatal"] = f"{type(e).__name__}: {e}"
     return diag
