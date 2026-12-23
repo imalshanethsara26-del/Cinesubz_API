@@ -1,7 +1,7 @@
 """
-CineSubz API v5.0 (Adaptive Discovery + Full Trace) — single file.
+CineSubz API v6.0 (Master Resilience Edition) — single file.
 
-  GET /dl?movie=<url>&trace=1
+  GET /dl?movie=<url>&trace=1&strategy=auto
   GET /trace?movie=<url>
   GET /movie?url=<url>&deep=1
   GET /search?q=ramayana
@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import html as htmlmod
+import json
 import logging
 import os
 import random
@@ -26,7 +27,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 from Crypto.Cipher import AES
@@ -173,7 +174,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="5.0-adaptive", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="6.0-master", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -640,7 +641,7 @@ def allowed_drive(url: str) -> bool:
     return host.endswith("csplayer2.space") or "cinesubz" in host
 
 
-# ---------------------------------------------------------------- adaptive discovery + resolvers
+# ---------------------------------------------------------------- master resolvers
 def extract_direct_candidates(body: str) -> list[str]:
     found = re.findall(
         r'https?://[^\s"\'<>]+(?:\.mp4|\.mkv|\.zip|\?ext=(?:mp4|mkv|zip)|r2\.dev|cloudflarestorage|csplayer2)[^\s"\'<>]*',
@@ -684,6 +685,82 @@ async def discover_from_scripts(base_url: str, body: str, trace: TraceLog | None
     return combined, endpoints
 
 
+def _extract_urls_from_payload(obj: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, str):
+        for m in re.findall(r'https?://[^\s"\'<>]+', obj):
+            found.append(m)
+        if re.fullmatch(r"[A-Za-z0-9+/=]{24,}", obj.strip()):
+            try:
+                dec = base64.b64decode(obj.strip() + "===").decode("utf-8", "ignore")
+                for m in re.findall(r'https?://[^\s"\'<>]+', dec):
+                    found.append(m)
+            except Exception:  # noqa: BLE001
+                pass
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            found.extend(_extract_urls_from_payload(v))
+    elif isinstance(obj, list):
+        for v in obj:
+            found.extend(_extract_urls_from_payload(v))
+    return list(dict.fromkeys(found))
+
+
+async def _try_api_download_data(
+    endpoints: list[str],
+    final_drive: str,
+    trace: TraceLog | None = None,
+) -> dict[str, Any] | None:
+    parsed = urlparse(final_drive)
+    qs = parse_qs(parsed.query)
+    code = (qs.get("code") or [None])[0]
+    ext = (qs.get("ext") or ["mp4"])[0]
+    payloads = [
+        {"url": final_drive, "path": parsed.path, "ext": ext},
+        {"file": parsed.path, "code": code},
+        {"path": parsed.path},
+    ]
+    hdrs = {**_XHR, "Referer": final_drive, "Origin": site_origin(final_drive)}
+    probes: list[dict[str, Any]] = []
+
+    for ep in endpoints[:4]:
+        for body_json in payloads:
+            try:
+                t0 = time.monotonic()
+                r = await http().post(ep, json=body_json, headers=hdrs, timeout=12.0)
+                ms = round((time.monotonic() - t0) * 1000, 1)
+                probes.append({"ep": ep, "status": r.status_code, "bytes": len(r.content), "ms": ms})
+                if r.status_code == 200:
+                    urls: list[str] = []
+                    try:
+                        urls = _extract_urls_from_payload(r.json())
+                    except Exception:  # noqa: BLE001
+                        urls = _extract_urls_from_payload(r.text)
+                    media = [u for u in urls if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare"))]
+                    if media:
+                        if trace:
+                            trace.add("api_download_data_hit", ep=ep, url=media[0], probes=probes[-6:])
+                        return split_extras(media[0])
+            except Exception as e:  # noqa: BLE001
+                probes.append({"ep": ep, "error": str(e)})
+        try:
+            r = await http().get(ep, params={"url": final_drive}, headers=hdrs, timeout=12.0)
+            probes.append({"ep": ep, "method": "GET", "status": r.status_code, "bytes": len(r.content)})
+            if r.status_code == 200:
+                urls = _extract_urls_from_payload(r.text)
+                media = [u for u in urls if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare"))]
+                if media:
+                    if trace:
+                        trace.add("api_download_data_hit_get", ep=ep, url=media[0])
+                    return split_extras(media[0])
+        except Exception:  # noqa: BLE001
+            pass
+
+    if trace:
+        trace.add("api_download_data_miss", probes=probes[:10])
+    return None
+
+
 async def resolve_http(
     drive_url: str,
     diag: dict[str, Any] | None = None,
@@ -723,103 +800,113 @@ async def resolve_http(
             probe_targets=probe_targets[:5],
         )
 
-    if not blobs:
-        preview = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:240]
-        if diag is not None:
-            diag["body_preview"] = preview
-        raise HTTPException(502, {
-            "error": "no download payloads (page changed, JS-driven, or IP blocked)",
-            "preview": preview,
-            "discovered_endpoints": discovered_eps[:8],
-            "direct_hints": direct_hints[:8],
-        })
+    # Tier 1: Legacy hex blob + HMAC/AES protobuf
+    if blobs:
+        hdrs = {
+            **_XHR,
+            "Content-Type": "text/plain",
+            "Referer": final_drive,
+            "Origin": site_origin(final_drive),
+        }
 
-    hdrs = {
-        **_XHR,
-        "Content-Type": "text/plain",
-        "Referer": final_drive,
-        "Origin": site_origin(final_drive),
-    }
-
-    async def post(target_url: str, blob: str, key: str, bits: int = 0x80) -> httpx.Response:
-        t0 = time.monotonic()
-        token = probe(key, bits)
-        resp = await http().post(
-            target_url,
-            content=bytes.fromhex(blob),
-            headers={**hdrs, "X-CS-T": token},
-        )
-        if trace:
-            trace.add(
-                "probe_post",
-                url=target_url,
-                key_masked=f"{key[:3]}***{key[-2:]}",
-                bits=hex(bits),
-                status=resp.status_code,
-                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
-                resp_bytes=len(resp.content),
+        async def post(target_url: str, blob: str, key: str, bits: int = 0x80) -> httpx.Response:
+            t0 = time.monotonic()
+            token = probe(key, bits)
+            resp = await http().post(
+                target_url,
+                content=bytes.fromhex(blob),
+                headers={**hdrs, "X-CS-T": token},
             )
-        return resp
+            if trace:
+                trace.add(
+                    "probe_post",
+                    url=target_url,
+                    key_masked=f"{key[:3]}***{key[-2:]}",
+                    bits=hex(bits),
+                    status=resp.status_code,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                    resp_bytes=len(resp.content),
+                )
+            return resp
 
-    async with _keys_lock:
-        good = first = good_target = None
-        denied = 0
-        for target_url in probe_targets[:4]:
-            for bits in (0x80, 0x00):
-                for hk in hmac_try:
-                    r = await post(target_url, blobs[0], hk, bits)
-                    if diag is not None and first is None:
-                        diag.update(first_status=r.status_code, first_body=r.text[:200])
-                    if r.status_code == 200:
-                        good, first, good_target = hk, r, target_url
-                        if diag is not None:
-                            diag.update(hmac_ok=hk, bits_ok=bits, target_ok=target_url)
+        async with _keys_lock:
+            good = first = good_target = None
+            denied = 0
+            for target_url in probe_targets[:4]:
+                for bits in (0x80, 0x00):
+                    for hk in hmac_try:
+                        r = await post(target_url, blobs[0], hk, bits)
+                        if diag is not None and first is None:
+                            diag.update(first_status=r.status_code, first_body=r.text[:200])
+                        if r.status_code == 200:
+                            good, first, good_target = hk, r, target_url
+                            if diag is not None:
+                                diag.update(hmac_ok=hk, bits_ok=bits, target_ok=target_url)
+                            break
+                        if r.status_code == 401:
+                            denied += 1
+                            continue
+                        if r.status_code == 403:
+                            try:
+                                e = r.json()
+                            except Exception:  # noqa: BLE001
+                                e = {}
+                            if e.get("e") == "list":
+                                raise HTTPException(403, "network blocked by origin")
+                            if e.get("e") == "rate":
+                                await asyncio.sleep(min(int(e.get("retryAfter", 10)), 12))
+                            continue
                         break
-                    if r.status_code == 401:
-                        denied += 1
-                        continue
-                    if r.status_code == 403:
-                        try:
-                            e = r.json()
-                        except Exception:  # noqa: BLE001
-                            e = {}
-                        if e.get("e") == "list":
-                            raise HTTPException(403, "network blocked by origin")
-                        if e.get("e") == "rate":
-                            await asyncio.sleep(min(int(e.get("retryAfter", 10)), 12))
-                        continue
-                    break
+                    if good:
+                        break
                 if good:
                     break
-            if good:
-                break
 
-        if not good or first is None or good_target is None:
-            raise HTTPException(
-                401, f"probe rejected ({denied} keys tried) - keys/endpoint rotated? see /debug"
-            )
-        _keys["hmac"] = good
+            if good and first is not None and good_target is not None:
+                _keys["hmac"] = good
+                for idx, blob in enumerate(blobs):
+                    r = first if idx == 0 else await post(good_target, blob, good)
+                    if r.status_code != 200:
+                        continue
+                    async for field in pb_fields(r.content):
+                        try:
+                            inner = unmangle(field.decode())
+                        except Exception:  # noqa: BLE001
+                            continue
+                        for ak in aes_try:
+                            try:
+                                url = base64.b64decode(aes_decrypt(inner, ak)).decode()
+                            except Exception:  # noqa: BLE001
+                                continue
+                            if url.startswith("http"):
+                                _keys["aes"] = ak
+                                if trace:
+                                    trace.add("decoded_direct_url", blob_index=idx, aes_key=ak, url=url)
+                                return split_extras(url)
 
-    for idx, blob in enumerate(blobs):
-        r = first if idx == 0 else await post(good_target, blob, good)
-        if r.status_code != 200:
-            continue
-        async for field in pb_fields(r.content):
-            try:
-                inner = unmangle(field.decode())
-            except Exception:  # noqa: BLE001
-                continue
-            for ak in aes_try:
-                try:
-                    url = base64.b64decode(aes_decrypt(inner, ak)).decode()
-                except Exception:  # noqa: BLE001
-                    continue
-                if url.startswith("http"):
-                    _keys["aes"] = ak
-                    if trace:
-                        trace.add("decoded_direct_url", blob_index=idx, aes_key=ak, url=url)
-                    return split_extras(url)
-    raise HTTPException(502, "could not decode a direct link")
+    # Tier 2: Discovered /api/download-data probes
+    api_endpoints = [u for u in (PROBE_URL_OVERRIDE, *discovered_eps) if u]
+    if not api_endpoints:
+        api_endpoints = [urljoin(site_origin(final_drive), "/api/download-data")]
+    api_hit = await _try_api_download_data(api_endpoints, final_drive, trace=trace)
+    if api_hit:
+        return api_hit
+
+    # Tier 3: Direct media hints inside HTML
+    media_hints = [u for u in direct_hints if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev"))]
+    if media_hints:
+        if trace:
+            trace.add("direct_hint_hit", url=media_hints[0])
+        return split_extras(media_hints[0])
+
+    preview = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:220]
+    if diag is not None:
+        diag["body_preview"] = preview
+    raise HTTPException(502, {
+        "error": "no download payloads (API/JS token required or IP blocked)",
+        "preview": preview,
+        "discovered_endpoints": discovered_eps[:8],
+    })
 
 
 def _browser_sync(drive_url: str) -> dict[str, Any]:
@@ -859,7 +946,7 @@ def _browser_sync(drive_url: str) -> dict[str, Any]:
                         break
                     except Exception:  # noqa: BLE001
                         continue
-            pg.wait_for_timeout(3500)
+            pg.wait_for_timeout(4000)
             opened = pg.evaluate("window.__o") or []
         finally:
             ctx.close()
@@ -934,7 +1021,7 @@ async def _resolve_cached(
 async def root():
     return {
         "ok": True,
-        "version": "5.0-adaptive",
+        "version": "6.0-master",
         "base": BASE,
         "proxy_enabled": bool(PROXY_URL),
         "browser": BROWSER,
@@ -946,6 +1033,7 @@ async def root():
 async def health():
     return {
         "ok": True,
+        "version": "6.0-master",
         "base": BASE,
         "probe_override": PROBE_URL_OVERRIDE or None,
         "proxy_enabled": bool(PROXY_URL),
