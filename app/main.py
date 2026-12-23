@@ -1,11 +1,11 @@
 """
-CineSubz API v3.0 (Super Trace Edition) — single file.
+CineSubz API v4.0 (Multi-Source + Full Trace) — single file.
 
   GET /dl?movie=<url>&trace=1
   GET /trace?movie=<url>
+  GET /movie?url=<url>&deep=1
   GET /search?q=ramayana
   GET /latest?page=1
-  GET /movie?url=<url>
   GET /download?movie=|?zt=|?drive=&trace=1
   GET /debug?drive=<drive url>
 
@@ -150,16 +150,18 @@ async def lifespan(_: FastAPI):
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         headers={"User-Agent": UA},
     )
-    try:
-        r = await _client.get(BASE + "/")
-        log.info("warm-up %s -> %s", BASE, r.status_code)
-    except Exception as e:  # noqa: BLE001
-        log.warning("warm-up failed: %s", e)
+    for host_base in (BASE, "https://cinesubz.net", "https://cinesubz.lk"):
+        try:
+            r = await _client.get(host_base + "/")
+            log.info("warm-up %s -> %s", host_base, r.status_code)
+            break
+        except Exception as e:  # noqa: BLE001
+            log.warning("warm-up failed %s: %s", host_base, e)
     yield
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="3.0-trace", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="4.0-omni", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -323,14 +325,26 @@ def split_extras(url: str) -> dict[str, Any]:
     return {"url": url, "mirrors": mirrors, "safe_url": safe}
 
 
-# ---------------------------------------------------------------- scrape
+# ---------------------------------------------------------------- scrape (multi-source)
 _CARD = re.compile(
     r'href="(https?://(?:www\.)?cinesubz\.(?:lk|net)/movies/[^"/]+/)"\s+title="([^"]*)"',
     re.S,
 )
-_ZT = re.compile(r'href="([^"]*/zt-links/[A-Za-z0-9_-]+/?)"[^>]*>(.*?)</a>', re.S | re.I)
+_ZT_ANY = re.compile(
+    r"""(?:href|data-href|data-url|data-link)\s*=\s*["']([^"']*zt-links[^"']*)["']""",
+    re.I,
+)
+_ZT_RAW = re.compile(
+    r"""https?\\?/\\?/[^"'\\\s<>]*zt-links\\?/[A-Za-z0-9_-]+\\?/?|\\?/zt-links\\?/[A-Za-z0-9_-]+\\?/?""",
+    re.I,
+)
+_DRIVE_ANY = re.compile(
+    r"""https?\\?/\\?/[^"'\\\s<>]*(?:csplayer2\.space|cscloud|pixeldrain|gofile|mediafire|mega\.nz|workers\.dev|r2\.dev)[^"'\\\s<>]*""",
+    re.I,
+)
 _TGO = re.compile(r'href="([^"]*(?:/tgo/|t\.me/|telegram\.me/)[^"]*)"', re.I)
 _NONCE = re.compile(r'"nonce":"([A-Za-z0-9]{6,20})"')
+_POST_ID = re.compile(r'(?:post_id|data-post|postid)["\']?\s*[:=]\s*["\']?(\d{2,10})', re.I)
 
 _SRV = {
     f"https://google.com/server{n}/1:/": f"https://drive3.csplayer2.space/server{n}/"
@@ -338,6 +352,15 @@ _SRV = {
 }
 _SRV["https://google.com/server6/"] = "https://drive3.csplayer2.space/server6/"
 _SRV["https://google.com/server7/"] = "https://drive3.csplayer2.space/server7/"
+
+
+def _clean_url(raw: str, origin: str) -> str:
+    u = htmlmod.unescape(raw).replace("\\/", "/").replace("\\u0026", "&").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    elif u.startswith("/"):
+        u = urljoin(origin + "/", u.lstrip("/"))
+    return u
 
 
 def _decode_tgo(url: str) -> str:
@@ -351,6 +374,20 @@ def _decode_tgo(url: str) -> str:
         return d if d.startswith("http") else url
     except Exception:  # noqa: BLE001
         return url
+
+
+def _detect_quality(text: str) -> str | None:
+    low = text.lower()
+    for q in QUALITIES:
+        if q in low:
+            return q
+    if "4k" in low or "uhd" in low:
+        return "2160p"
+    if "fhd" in low or "full hd" in low:
+        return "1080p"
+    if "hd" in low:
+        return "720p"
+    return None
 
 
 def cards(page: str) -> list[dict[str, Any]]:
@@ -385,35 +422,118 @@ def movie_details(url: str, body: str) -> dict[str, Any]:
     p = re.search(r'class="[^"]*poster-img[^"]*"[^>]*src="([^"]+)"', body)
 
     links, seen = [], set()
-    for m in _ZT.finditer(body):
-        zt = urljoin(origin + "/", m.group(1).lstrip("/"))
-        if zt in seen:
-            continue
-        seen.add(zt)
-        meta = re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
-        q = next((x for x in QUALITIES if x in meta.lower()), None)
+
+    def add_link(raw_u: str, label: str, kind: str) -> None:
+        u = _clean_url(raw_u, origin)
+        if not u.startswith("http") or u in seen:
+            return
+        seen.add(u)
+        meta = re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"<[^>]+>", " ", label))).strip()
         size = re.search(r"([\d.]+\s*(?:GB|MB))", meta, re.I)
         links.append({
-            "zt": zt,
-            "quality": q,
+            "kind": kind,
+            "zt": u if "/zt-links/" in u else None,
+            "drive": u if "/zt-links/" not in u else None,
+            "quality": _detect_quality(meta + " " + u),
             "size": size.group(1) if size else None,
-            "label": meta,
+            "label": meta[:160] or kind,
         })
 
-    tg = []
+    # 1) HTML anchors & data-* attributes
+    for m in re.finditer(
+        r"""<a\b[^>]*?(?:href|data-href|data-url)=["']([^"']*zt-links[^"']*)["'][^>]*>(.*?)</a>""",
+        body,
+        re.S | re.I,
+    ):
+        add_link(m.group(1), m.group(2), "zt")
+
+    for m in _ZT_ANY.finditer(body):
+        add_link(m.group(1), m.group(1), "zt")
+
+    # 2) Escaped / JSON / JS inline zt-links
+    for m in _ZT_RAW.finditer(body):
+        add_link(m.group(0), m.group(0), "zt_raw")
+
+    # 3) Direct drive / mirror URLs in HTML/JS
+    for m in _DRIVE_ANY.finditer(body):
+        u = _clean_url(m.group(0), origin)
+        if "csplayer2.space" in u:
+            add_link(u, u, "drive")
+
+    # 4) Telegram / tgo links
+    tg: list[str] = []
     for m in _TGO.finditer(body):
         dec = _decode_tgo(htmlmod.unescape(m.group(1)))
         if dec.startswith("http") and dec not in tg:
             tg.append(dec)
+
+    post_m = _POST_ID.search(body)
+    nonce_m = _NONCE.search(body)
+    snippets = [
+        re.sub(r"\s+", " ", m.group(0))[:200]
+        for m in re.finditer(r".{0,30}(?:zt-links|csplayer2|download-link).{0,100}", body, re.I | re.S)
+    ][:8]
 
     return {
         "url": url,
         "title": htmlmod.unescape(re.sub(r"<[^>]+>", "", t.group(1)).strip()) if t else None,
         "poster": p.group(1) if p else None,
         "description": htmlmod.unescape(re.sub(r"<[^>]+>", "", d.group(1))).strip() if d else None,
+        "post_id": int(post_m.group(1)) if post_m else None,
+        "nonce": nonce_m.group(1) if nonce_m else None,
         "links": links,
         "telegram_links": tg,
+        "debug_snippets": snippets,
     }
+
+
+async def try_wp_ajax_links(
+    movie_url: str,
+    details: dict[str, Any],
+    trace: TraceLog | None = None,
+) -> list[dict[str, Any]]:
+    """HTML වල links නැත්නම් WordPress admin-ajax / REST endpoints try කරනවා."""
+    post_id = details.get("post_id")
+    if not post_id:
+        return []
+    origin = site_origin(movie_url)
+    nonce = details.get("nonce") or ""
+    found: list[dict[str, Any]] = []
+
+    actions = (
+        "doo_player_ajax",
+        "cinesubz_download_links",
+        "get_download_links",
+        "load_download_box",
+    )
+    for act in actions:
+        ajax_url = f"{origin}/wp-admin/admin-ajax.php"
+        try:
+            t0 = time.monotonic()
+            r = await http().post(
+                ajax_url,
+                data={"action": act, "post": str(post_id), "post_id": str(post_id), "nonce": nonce},
+                headers={**_XHR, "Referer": movie_url, "Origin": origin},
+            )
+            if trace:
+                trace.add(
+                    "wp_ajax_probe",
+                    action=act,
+                    status=r.status_code,
+                    bytes=len(r.content),
+                    ms=round((time.monotonic() - t0) * 1000, 1),
+                )
+            if r.status_code == 200 and len(r.text) > 20:
+                sub = movie_details(movie_url, r.text)
+                for lk in sub["links"]:
+                    if lk not in found:
+                        found.append(lk)
+                if found:
+                    break
+        except Exception as e:  # noqa: BLE001
+            if trace:
+                trace.add("wp_ajax_error", action=act, error=str(e))
+    return found
 
 
 def normalize_query(q: str) -> list[str]:
@@ -756,6 +876,7 @@ async def _resolve_cached(
 async def root():
     return {
         "ok": True,
+        "version": "4.0-omni",
         "base": BASE,
         "browser": BROWSER,
         "endpoints": ["/health", "/latest", "/search", "/movie", "/dl", "/trace", "/download", "/debug"],
@@ -816,11 +937,16 @@ async def latest(page: int = Query(1, ge=1, le=500)):
 
 
 @app.get("/movie")
-async def movie(url: str):
+async def movie(url: str, deep: bool = False):
     if not is_cinesubz_url(url):
         raise HTTPException(400, "must be a cinesubz.lk or cinesubz.net url")
-    body, final_url = await get_text(url)
-    return {**movie_details(final_url, body), "requested_url": url}
+    tlog = TraceLog()
+    body, final_url = await get_text(url, trace=tlog)
+    details = movie_details(final_url, body)
+    if deep and not details["links"]:
+        extra_links = await try_wp_ajax_links(final_url, details, trace=tlog)
+        details["links"].extend(extra_links)
+    return {**details, "requested_url": url, "trace": tlog.events}
 
 
 @app.get("/trace")
@@ -844,17 +970,23 @@ async def dl(
     tlog = TraceLog()
     body, final_movie = await get_text(movie, trace=tlog)
     details = movie_details(final_movie, body)
-    links = [x for x in details["links"] if x.get("zt")]
+    links = [x for x in details["links"] if x.get("zt") or x.get("drive")]
+
+    if not links:
+        ajax_links = await try_wp_ajax_links(final_movie, details, trace=tlog)
+        links.extend(ajax_links)
 
     if not links:
         payload: dict[str, Any] = {
             "status": False,
             "movie": final_movie,
             "title": details.get("title"),
+            "post_id": details.get("post_id"),
             "count": 0,
             "downloads": [],
             "telegram_links": details.get("telegram_links", []),
-            "reason": "no /zt-links found on movie page",
+            "debug_snippets": details.get("debug_snippets", []),
+            "reason": "no zt/drive links found in HTML or WP AJAX",
         }
         if trace:
             payload["trace"] = tlog.events
@@ -873,7 +1005,13 @@ async def dl(
     for item in links:
         item_trace = TraceLog()
         try:
-            result, cached = await _resolve_cached(item["zt"], strategy, trace=item_trace)
+            if item.get("zt"):
+                result, cached = await _resolve_cached(item["zt"], strategy, trace=item_trace)
+            else:
+                drv = item["drive"]
+                result, cached = await cache.get_or_compute(
+                    cache_key(drv), DIRECT_TTL, lambda d=drv: _resolve(d, strategy, trace=item_trace)
+                )
             entry = {
                 "quality": item.get("quality"),
                 "size": item.get("size"),
@@ -883,21 +1021,21 @@ async def dl(
                 "safe_url": result.get("safe_url"),
                 "via": result.get("via"),
                 "expires_in": result.get("expires_in"),
-                "zt_page": item["zt"],
+                "zt_page": item.get("zt") or item.get("drive"),
                 "cached": cached,
             }
             if trace:
                 entry["trace"] = item_trace.events
             downloads.append(entry)
         except HTTPException as e:
-            err = {"quality": item.get("quality"), "zt_page": item["zt"], "error": e.detail}
+            err = {"quality": item.get("quality"), "zt_page": item.get("zt") or item.get("drive"), "error": e.detail}
             if trace:
                 err["trace"] = item_trace.events
             failed.append(err)
         except Exception as e:  # noqa: BLE001
             err = {
                 "quality": item.get("quality"),
-                "zt_page": item["zt"],
+                "zt_page": item.get("zt") or item.get("drive"),
                 "error": f"{type(e).__name__}: {e}",
             }
             if trace:
