@@ -1,5 +1,5 @@
 """
-CineSubz API v6.2 (Path-Concat API Edition) — single file.
+CineSubz API v6.3 (Redirect Resolver Edition) — single file.
 
   GET /dl?movie=<url>&trace=1&strategy=auto
   GET /trace?movie=<url>
@@ -26,7 +26,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable
-from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 from Crypto.Cipher import AES
@@ -173,7 +173,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="6.2-path-concat", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="6.3-redirect-resolver", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -705,31 +705,46 @@ def _extract_urls_from_payload(obj: Any) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def _parse_download_api_response(resp_text: str) -> dict[str, Any] | None:
+async def _follow_redirect_url(
+    redirect_url: str,
+    referer: str,
+    trace: TraceLog | None = None,
+) -> tuple[str, int, str | None]:
+    hdrs = {**_NAV, "Referer": referer}
     try:
-        data = httpx.Response(200, text=resp_text).json()
-    except Exception:  # noqa: BLE001
-        data = None
-
-    urls = _extract_urls_from_payload(data if data is not None else resp_text)
-    media = [
-        u for u in urls
-        if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare", "download"))
-    ]
-    if media:
-        out = split_extras(media[0])
-        if isinstance(data, dict):
-            extra_mirrors = data.get("mirrors") or data.get("links") or []
-            if isinstance(extra_mirrors, list):
-                for m in extra_mirrors:
-                    if isinstance(m, str) and m.startswith("http") and m not in out["mirrors"]:
-                        out["mirrors"].append(m)
-            if data.get("filename"):
-                out["filename"] = data["filename"]
-            if data.get("size"):
-                out["size"] = data["size"]
-        return out
-    return None
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0, connect=10.0),
+            follow_redirects=False,
+            http2=True,
+            headers={"User-Agent": UA},
+            proxy=PROXY_URL,
+        ) as cli:
+            cur = redirect_url
+            last_status = 0
+            last_ct = None
+            for hop in range(6):
+                r = await cli.get(cur, headers=hdrs)
+                last_status = r.status_code
+                last_ct = r.headers.get("content-type")
+                loc = r.headers.get("location")
+                if trace:
+                    trace.add(
+                        "redirect_hop",
+                        hop=hop + 1,
+                        url=cur,
+                        status=r.status_code,
+                        location=loc,
+                        content_type=last_ct,
+                    )
+                if loc:
+                    cur = urljoin(cur, loc)
+                    continue
+                return cur, last_status, last_ct
+            return cur, last_status, last_ct
+    except Exception as e:  # noqa: BLE001
+        if trace:
+            trace.add("redirect_hop_error", url=redirect_url, error=str(e))
+        return redirect_url, 0, None
 
 
 async def _try_api_download_data(
@@ -741,75 +756,69 @@ async def _try_api_download_data(
     origin = site_origin(final_drive)
     current_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
 
-    # Exact JS pattern from page: '/api/download-data' + window.location.pathname + window.location.search
-    concat_urls: list[str] = []
-    base_api = PROBE_URL_OVERRIDE or f"{origin}/api/download-data"
-    base_api = base_api.rstrip("/")
-    concat_urls.append(f"{base_api}{current_path}")
-    concat_urls.append(f"{base_api}/{current_path.lstrip('/')}")
-
-    for ep in endpoints[:4]:
-        ep_clean = ep.rstrip("/")
-        for cand in (f"{ep_clean}{current_path}", f"{ep_clean}/{current_path.lstrip('/')}"):
-            if cand not in concat_urls:
-                concat_urls.append(cand)
-
+    base_api = (PROBE_URL_OVERRIDE or f"{origin}/api/download-data").rstrip("/")
+    target = f"{base_api}{current_path}"
     hdrs = {**_XHR, "Referer": final_drive, "Origin": origin}
-    probes: list[dict[str, Any]] = []
 
-    for target in concat_urls[:8]:
+    redirects: list[str] = []
+    extra_meta: dict[str, Any] = {}
+
+    for attempt in range(2):
         try:
             t0 = time.monotonic()
-            r = await http().get(target, headers=hdrs, timeout=15.0)
+            r = await http().get(target, headers=hdrs, timeout=20.0)
             ms = round((time.monotonic() - t0) * 1000, 1)
-            probes.append({
-                "ep": target,
-                "method": "GET",
-                "status": r.status_code,
-                "bytes": len(r.content),
-                "ms": ms,
-                "body": r.text[:220],
-            })
+            if trace:
+                trace.add(
+                    "api_download_data_resp",
+                    attempt=attempt + 1,
+                    ep=target,
+                    status=r.status_code,
+                    bytes=len(r.content),
+                    ms=ms,
+                    body=r.text[:260],
+                )
             if r.status_code == 200:
-                parsed_res = _parse_download_api_response(r.text)
-                if parsed_res:
-                    if trace:
-                        trace.add("api_download_data_hit", ep=target, result=parsed_res, probes=probes[-6:])
-                    return parsed_res
+                try:
+                    data = r.json()
+                except Exception:  # noqa: BLE001
+                    data = None
+                if isinstance(data, dict):
+                    for k in ("filename", "size", "quality"):
+                        if data.get(k) and k not in extra_meta:
+                            extra_meta[k] = data[k]
+                    redir = data.get("redirect") or data.get("url") or data.get("download_url")
+                    if isinstance(redir, str) and redir.strip():
+                        full_r = urljoin(origin + "/", redir.strip().lstrip("/")) if redir.startswith("/") else redir.strip()
+                        if full_r not in redirects:
+                            redirects.append(full_r)
+                    for m in (data.get("mirrors") or data.get("links") or []):
+                        if isinstance(m, str) and m.strip():
+                            full_m = urljoin(origin + "/", m.strip().lstrip("/")) if m.startswith("/") else m.strip()
+                            if full_m not in redirects:
+                                redirects.append(full_m)
+                urls = _extract_urls_from_payload(data if data is not None else r.text)
+                for u in urls:
+                    if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare")) and u not in redirects:
+                        redirects.append(u)
         except Exception as e:  # noqa: BLE001
-            probes.append({"ep": target, "method": "GET", "error": str(e)})
+            if trace:
+                trace.add("api_download_data_err", attempt=attempt + 1, ep=target, error=str(e))
 
-    # Fallback query / POST variations
-    qs = parse_qs(parsed.query)
-    code = (qs.get("code") or [None])[0]
-    ext = (qs.get("ext") or ["mp4"])[0]
-    for target in (base_api, *endpoints[:2]):
-        try:
-            r = await http().get(target, params={"url": final_drive, "path": parsed.path, "ext": ext}, headers=hdrs, timeout=12.0)
-            probes.append({"ep": target, "method": "GET_Q", "status": r.status_code, "bytes": len(r.content), "body": r.text[:160]})
-            if r.status_code == 200:
-                parsed_res = _parse_download_api_response(r.text)
-                if parsed_res:
-                    if trace:
-                        trace.add("api_download_data_hit_q", ep=target, result=parsed_res)
-                    return parsed_res
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            r = await http().post(target, json={"url": final_drive, "path": parsed.path, "code": code, "ext": ext}, headers=hdrs, timeout=12.0)
-            probes.append({"ep": target, "method": "POST", "status": r.status_code, "bytes": len(r.content), "body": r.text[:160]})
-            if r.status_code == 200:
-                parsed_res = _parse_download_api_response(r.text)
-                if parsed_res:
-                    if trace:
-                        trace.add("api_download_data_hit_post", ep=target, result=parsed_res)
-                    return parsed_res
-        except Exception:  # noqa: BLE001
-            pass
+    if not redirects:
+        return None
 
-    if trace:
-        trace.add("api_download_data_miss", probes=probes[:12])
-    return None
+    primary = redirects[0]
+    resolved_url, hop_status, content_type = await _follow_redirect_url(primary, final_drive, trace=trace)
+    return {
+        "url": resolved_url,
+        "redirect_url": primary,
+        "redirect_status": hop_status,
+        "content_type": content_type,
+        "mirrors": redirects[1:],
+        "safe_url": None,
+        **extra_meta,
+    }
 
 
 async def resolve_http(
@@ -890,7 +899,6 @@ async def resolve_http(
 
         async with _keys_lock:
             good = first = good_target = None
-            denied = 0
             for target_url in probe_targets[:4]:
                 for bits in (0x80, 0x00):
                     for hk in hmac_try:
@@ -903,7 +911,6 @@ async def resolve_http(
                                 diag.update(hmac_ok=hk, bits_ok=bits, target_ok=target_url)
                             break
                         if r.status_code == 401:
-                            denied += 1
                             continue
                         if r.status_code == 403:
                             try:
@@ -1081,7 +1088,7 @@ async def _resolve_cached(
 async def root():
     return {
         "ok": True,
-        "version": "6.2-path-concat",
+        "version": "6.3-redirect-resolver",
         "base": BASE,
         "proxy_enabled": bool(PROXY_URL),
         "browser": BROWSER,
@@ -1093,7 +1100,7 @@ async def root():
 async def health():
     return {
         "ok": True,
-        "version": "6.2-path-concat",
+        "version": "6.3-redirect-resolver",
         "base": BASE,
         "probe_override": PROBE_URL_OVERRIDE or None,
         "proxy_enabled": bool(PROXY_URL),
@@ -1234,6 +1241,8 @@ async def dl(
                 "size": item.get("size"),
                 "label": item.get("label"),
                 "url": result.get("url"),
+                "redirect_url": result.get("redirect_url"),
+                "content_type": result.get("content_type"),
                 "mirrors": result.get("mirrors", []),
                 "safe_url": result.get("safe_url"),
                 "via": result.get("via"),
