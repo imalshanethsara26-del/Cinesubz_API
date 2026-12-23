@@ -1,8 +1,14 @@
 """
-CineSubz API (v2.1) — cinesubz.lk /movie -> /zt-link -> csplayer2.space -> direct/CF link
-  GET /dl?movie=<movie url>[&quality=1080p]
-  GET /download?movie=... | ?zt=... | ?drive=...
-  GET /debug?url=<movie/zt/drive url>
+CineSubz API — එක file එකේ.
+
+  GET /search?q=ramayana
+  GET /latest?page=1
+  GET /movie?url=<movie url>
+  GET /dl?movie=<movie url>[&quality=1080p]        <-- කෙළින්ම ලින්ක් එක
+  GET /download?movie=|?zt=|?drive=
+  GET /debug?drive=<drive url>                     <-- fail වෙනවා නම් හේතුව
+
+Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
 """
 from __future__ import annotations
 
@@ -17,25 +23,25 @@ import random
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
-from urllib.parse import urljoin, urlparse
+from typing import Any, AsyncIterator, Awaitable, Callable
+from urllib.parse import urlparse
 
 import httpx
 from Crypto.Cipher import AES
 from fastapi import FastAPI, HTTPException, Query
 
-BASE = os.getenv("CINESUBZ_BASE_URL", "https://cinesubz.lk").rstrip("/")
+# ---------------------------------------------------------------- config
+BASE = os.getenv("CINESUBZ_BASE_URL", "https://cinesubz.net").rstrip("/")
 UA = os.getenv(
     "CINESUBZ_USER_AGENT",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 )
-HMAC_KEY = os.getenv("CINESUBZ_HMAC_KEY", "9VZpSzA")
-AES_KEY = os.getenv("CINESUBZ_AES_KEY", "7kcvRxIJpbCiXOKhp3jOxQDWtr")
 DIRECT_TTL = int(os.getenv("CINESUBZ_DIRECT_TTL", str(11 * 3600)))
 BROWSER = os.getenv("ENABLE_BROWSER", "0") == "1"
-ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+PORT = int(os.getenv("PORT", "8000"))
 QUALITIES = ("2160p", "1080p", "720p", "480p", "360p")
+ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 
 log = logging.getLogger("cinesubz")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -50,7 +56,7 @@ _NAV = {
     "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "document",
     "sec-fetch-mode": "navigate",
-    "sec-fetch-site": "cross-site",
+    "sec-fetch-site": "same-origin",
     "sec-fetch-user": "?1",
 }
 _XHR = {
@@ -61,13 +67,15 @@ _XHR = {
     "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
-    "sec-fetch-site": "cross-site",
+    "sec-fetch-site": "same-origin",
 }
 
 
+# ---------------------------------------------------------------- cache
 class TTLCache:
     def __init__(self) -> None:
         self._d: dict[str, tuple[float, Any]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
 
     def get(self, k: str) -> Any | None:
         v = self._d.get(k)
@@ -86,12 +94,33 @@ class TTLCache:
         now = time.time()
         for k in [k for k, v in self._d.items() if v[0] < now]:
             self._d.pop(k, None)
+        for k in [k for k, v in self._locks.items() if not v.locked()]:
+            self._locks.pop(k, None)
+
+    async def get_or_compute(
+        self, key: str, ttl: float, factory: Callable[[], Awaitable[Any]]
+    ) -> tuple[Any, bool]:
+        hit = self.get(key)
+        if hit is not None:
+            return hit, True
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            hit = self.get(key)
+            if hit is not None:
+                return hit, True
+            value = await factory()
+            self.set(key, value, ttl)
+            self.sweep()
+            return value, False
 
 
 cache = TTLCache()
-_client: httpx.AsyncClient | None = None
-_keys = {"hmac": HMAC_KEY, "aes": AES_KEY}
+_keys = {
+    "hmac": os.getenv("CINESUBZ_HMAC_KEY", "9VZpSzA"),
+    "aes": os.getenv("CINESUBZ_AES_KEY", "7kcvRxIJpbCiXOKhp3jOxQDWtr"),
+}
 _keys_lock = asyncio.Lock()
+_client: httpx.AsyncClient | None = None
 
 
 @asynccontextmanager
@@ -105,14 +134,14 @@ async def lifespan(_: FastAPI):
         headers={"User-Agent": UA},
     )
     try:
-        await _client.get(BASE + "/", headers=_NAV)
-    except Exception:  # noqa: BLE001
-        log.warning("warmup failed")
+        await _client.get(BASE + "/")          # cookie warm-up
+    except Exception:                          # noqa: BLE001
+        log.warning("warm-up failed")
     yield
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="2.1", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="2.0", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -120,12 +149,7 @@ def http() -> httpx.AsyncClient:
     return _client
 
 
-def _host_ok(url: str, allowed: tuple[str, ...]) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return any(host == d or host.endswith("." + d) for d in allowed)
-
-
-async def get_page(url: str, referer: str | None = None, tries: int = 3) -> tuple[str, str]:
+async def get_text(url: str, referer: str | None = None, tries: int = 3) -> str:
     hdrs = dict(_NAV)
     if referer:
         hdrs["Referer"] = referer
@@ -133,7 +157,7 @@ async def get_page(url: str, referer: str | None = None, tries: int = 3) -> tupl
     for i in range(tries):
         r = await http().get(url, headers=hdrs)
         if r.status_code == 200:
-            return str(r.url), r.text
+            return r.text
         last = str(r.status_code)
         if r.status_code in (403, 429, 502, 503, 504):
             await asyncio.sleep(1.2 * (i + 1))
@@ -142,13 +166,8 @@ async def get_page(url: str, referer: str | None = None, tries: int = 3) -> tupl
     raise HTTPException(502, f"fetch failed ({last}): {url}")
 
 
-async def get_text(url: str, referer: str | None = None, tries: int = 3) -> str:
-    _, body = await get_page(url, referer=referer, tries=tries)
-    return body
-
-
-# --------------------------------------------------------------- crypto
-def evp(pw: bytes, salt: bytes, n: int = 48) -> bytes:
+# ---------------------------------------------------------------- crypto
+def _evp(pw: bytes, salt: bytes, n: int = 48) -> bytes:
     out, prev = b"", b""
     while len(out) < n:
         prev = hashlib.md5(prev + pw + salt).digest()
@@ -160,7 +179,7 @@ def aes_decrypt(blob_b64: str, passphrase: str) -> str:
     raw = base64.b64decode(blob_b64)
     if raw[:8] != b"Salted__":
         raise ValueError("not openssl blob")
-    kv = evp(passphrase.encode(), raw[8:16])
+    kv = _evp(passphrase.encode(), raw[8:16])
     pt = AES.new(kv[:32], AES.MODE_CBC, kv[32:]).decrypt(raw[16:])
     pad = pt[-1]
     if not 1 <= pad <= 16:
@@ -179,20 +198,25 @@ def unmangle(text: str) -> str:
 
 
 async def pb_fields(buf: bytes) -> AsyncIterator[bytes]:
+    """protobuf message එකේ හැම length-delimited field එකක්ම."""
     i, n = 0, len(buf)
     while i < n:
         tag, sh = 0, 0
         while i < n:
-            b = buf[i]; i += 1
-            tag |= (b & 0x7F) << sh; sh += 7
+            b = buf[i]
+            i += 1
+            tag |= (b & 0x7F) << sh
+            sh += 7
             if not b & 0x80:
                 break
         wt = tag & 7
         if wt == 2:
             ln, sh = 0, 0
             while i < n:
-                b = buf[i]; i += 1
-                ln |= (b & 0x7F) << sh; sh += 7
+                b = buf[i]
+                i += 1
+                ln |= (b & 0x7F) << sh
+                sh += 7
                 if not b & 0x80:
                     break
             yield buf[i:i + ln]
@@ -235,48 +259,46 @@ def split_extras(url: str) -> dict[str, Any]:
     return {"url": url, "mirrors": mirrors, "safe_url": safe}
 
 
-# --------------------------------------------------------------- scrape
-_CARD = re.compile(r'href="(https?://[^"]*/movies?/[^"/]+/)"[^>]*>(.*?)</a>', re.S | re.I)
-_ZT_A = re.compile(r'href="([^"]*/zt-links?[^"]*)"[^>]*>(.*?)</a>', re.S | re.I)
-_ZT_ANY = re.compile(r'href="([^"]*/zt-links?[^"]*)"', re.I)
+# ---------------------------------------------------------------- scrape
+_CARD = re.compile(r'href="(https://cinesubz\.net/movies/[^"/]+/)"\s+title="([^"]*)"', re.S)
+_ZT = re.compile(r'(/zt-links/[A-Za-z0-9_-]+/)"[^>]*>(.*?)</a>', re.S | re.I)
 _TGO = re.compile(r'href="([^"]*(?:/tgo/|t\.me/|telegram\.me/)[^"]*)"', re.I)
-_DIRECT_CAND = re.compile(
-    r'https?://[^\s"\'<>]*(?:r2\.dev|cloudflarestorage|workers\.dev|csplayer2\.space|download|stream)[^\s"\'<>]*\.(?:mp4|mkv|zip)[^\s"\'<>]*',
-    re.I,
-)
+_NONCE = re.compile(r'"nonce":"([A-Za-z0-9]{6,20})"')
+
+_SRV = {f"https://google.com/server{n}/1:/": f"https://drive3.csplayer2.space/server{n}/"
+        for n in range(1, 6)}
+_SRV["https://google.com/server6/"] = "https://drive3.csplayer2.space/server6/"
+_SRV["https://google.com/server7/"] = "https://drive3.csplayer2.space/server7/"
 
 
-def _decode_tgo(href: str) -> str:
-    href = htmlmod.unescape(href)
-    t = re.search(r"/tgo/([A-Za-z0-9+/=_-]+)", href)
-    if t:
-        p = t.group(1).replace("-", "+").replace("_", "/")
-        p += "=" * (-len(p) % 4)
-        try:
-            d = base64.b64decode(p).decode("utf-8", "ignore").strip()
-            if d.startswith("http"):
-                return d
-        except Exception:  # noqa: BLE001
-            pass
-    return href
+def _decode_tgo(url: str) -> str:
+    m = re.search(r"/tgo/([A-Za-z0-9+/=_-]+)", url)
+    if not m:
+        return url
+    p = m.group(1).replace("-", "+").replace("_", "/")
+    p += "=" * (-len(p) % 4)
+    try:
+        d = base64.b64decode(p).decode("utf-8", "ignore").strip()
+        return d if d.startswith("http") else url
+    except Exception:                                          # noqa: BLE001
+        return url
 
 
 def cards(page: str) -> list[dict[str, Any]]:
     out, seen = [], set()
     for m in _CARD.finditer(page):
-        url = htmlmod.unescape(m.group(1))
+        url = m.group(1)
         if url in seen:
             continue
         seen.add(url)
-        title = re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
+        title = htmlmod.unescape(m.group(2))
         w = page[m.end(): m.end() + 1200]
-        p = re.search(r'src="([^"]*/wp-content/uploads/[^"]+)"', w)
+        p = re.search(r'src="(https://cinesubz\.net/wp-content/uploads/[^"]+)"', w)
         im = re.search(r'imdb-score[^>]*>\s*([\d.]+)', w) or re.search(r"★\s*([\d.]+)", w)
         q = re.search(r'(?:data-quality|badge-quality)[^>]*>\s*([^<]{2,12})<', w)
         y = re.search(r"\((\d{4})\)", title)
         out.append({
-            "title": title or url.rstrip("/").rsplit("/", 1)[-1],
-            "url": url,
+            "title": title, "url": url,
             "slug": url.rstrip("/").rsplit("/", 1)[-1],
             "poster": p.group(1) if p else None,
             "imdb": float(im.group(1)) if im else None,
@@ -286,114 +308,122 @@ def cards(page: str) -> list[dict[str, Any]]:
     return out
 
 
-def movie_links(base_url: str, body: str) -> list[dict[str, Any]]:
-    out, seen = [], set()
-    for m in _ZT_A.finditer(body):
-        zt = urljoin(base_url + "/", htmlmod.unescape(m.group(1)))
+def movie_details(url: str, body: str) -> dict[str, Any]:
+    t = re.search(r"<h3>(.*?)</h3>", body, re.S) or re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S)
+    d = re.search(r'<div[^>]*class="[^"]*details-desc[^"]*"[^>]*>(.*?)</div>', body, re.S)
+    p = re.search(r'class="[^"]*poster-img[^"]*"[^>]*src="([^"]+)"', body)
+
+    links, seen = [], set()
+    for m in _ZT.finditer(body):
+        zt = BASE + m.group(1)
         if zt in seen:
             continue
         seen.add(zt)
-        win = body[max(0, m.start() - 250): min(len(body), m.end() + 450)]
         meta = re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
-        txt = f"{meta} {re.sub(r'<[^>]+>', ' ', win)}"
-        q = next((x for x in QUALITIES if x in txt.lower()), None)
-        size = re.search(r"([\d.]+\s*(?:GB|MB))", txt, re.I)
-        out.append({
-            "zt": zt,
-            "quality": q,
-            "size": size.group(1) if size else None,
-            "label": meta or zt.rsplit("/", 1)[-1],
-        })
-    if not out:
-        for m in _ZT_ANY.finditer(body):
-            zt = urljoin(base_url + "/", htmlmod.unescape(m.group(1)))
-            if zt in seen:
-                continue
-            seen.add(zt)
-            win = body[max(0, m.start() - 200): min(len(body), m.end() + 200)]
-            q = next((x for x in QUALITIES if x in win.lower()), None)
-            out.append({"zt": zt, "quality": q, "size": None, "label": q or zt})
-    return out
+        q = next((x for x in QUALITIES if x in meta.lower()), None)
+        size = re.search(r"([\d.]+\s*(?:GB|MB))", meta, re.I)
+        links.append({"zt": zt, "quality": q,
+                      "size": size.group(1) if size else None, "label": meta})
 
-
-def telegram_links(body: str) -> list[str]:
-    out: list[str] = []
+    tg = []
     for m in _TGO.finditer(body):
-        href = _decode_tgo(m.group(1))
-        if href not in out:
-            out.append(href)
-    return out
-
-
-def extract_player_targets(page_url: str, body: str) -> dict[str, Any]:
-    hrefs: list[str] = []
-    for m in re.finditer(
-        r'(?:href|data-url|data-href|data-link|action)=["\']([^"\']+)["\']',
-        body,
-        re.I,
-    ):
-        u = urljoin(page_url, htmlmod.unescape(m.group(1)))
-        if any(k in u.lower() for k in ("csplayer2", "r2.dev", "cloudflare", "download", "ext=", "code=")):
-            if u not in hrefs:
-                hrefs.append(u)
-
-    raw_urls = list(dict.fromkeys(_DIRECT_CAND.findall(body)))
-    meta_ref = None
-    mr = re.search(r'http-equiv=["\']refresh["\'][^>]*content=["\'][^"\']*url=([^"\']+)', body, re.I)
-    if mr:
-        meta_ref = urljoin(page_url, htmlmod.unescape(mr.group(1)))
+        dec = _decode_tgo(htmlmod.unescape(m.group(1)))
+        if dec.startswith("http") and dec not in tg:
+            tg.append(dec)
 
     return {
-        "final_page": page_url,
-        "meta_refresh": meta_ref,
-        "candidates": hrefs[:20],
-        "direct_matches": raw_urls[:10],
+        "url": url,
+        "title": htmlmod.unescape(re.sub(r"<[^>]+>", "", t.group(1)).strip()) if t else None,
+        "poster": p.group(1) if p else None,
+        "description": htmlmod.unescape(re.sub(r"<[^>]+>", "", d.group(1))).strip() if d else None,
+        "links": links,
+        "telegram_links": tg,
     }
 
 
-async def zt_to_drive(zt: str) -> dict[str, Any]:
-    final_url, body = await get_page(zt, referer=BASE + "/")
-    m = re.search(r'id=["\']link["\'][^>]*href=["\']([^"\']+)["\']', body, re.I)
-    if m:
-        target = urljoin(final_url, htmlmod.unescape(m.group(1)))
-        return {"url": target, "via": "id_link", "html": body}
-
-    for pat in (
-        r'href=["\']([^"\']*csplayer2\.space[^"\']*)["\']',
-        r'window\.location(?:\.href)?\s*=\s*["\']([^"\']+)["\']',
-    ):
-        rm = re.search(pat, body, re.I)
-        if rm:
-            target = urljoin(final_url, htmlmod.unescape(rm.group(1)))
-            return {"url": target, "via": "redirect_match", "html": body}
-
-    if _host_ok(final_url, ("csplayer2.space",)):
-        return {"url": final_url, "via": "zt_redirected_to_player", "html": body}
-
-    raise HTTPException(502, "no drive/player link on zt page")
+def normalize_query(q: str) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", q).strip()
+    stripped = re.sub(r"\b(sinhala|subtitles?|sub|cam|hdrip|web-?dl|bluray|\d{3,4}p)\b",
+                      " ", cleaned, flags=re.I)
+    stripped = re.sub(r"\(\d{4}\)", " ", stripped)
+    stripped = re.sub(r"\s+", " ", stripped).strip(" -_/")
+    out = [cleaned]
+    if stripped and stripped.lower() != cleaned.lower():
+        out.append(stripped)
+    return list(dict.fromkeys(c for c in out if len(c) >= 2))
 
 
-# --------------------------------------------------------------- resolvers
-async def resolve_http(drive_url: str, body_hint: str | None = None, diag: dict | None = None) -> dict[str, Any]:
-    if body_hint is None:
-        drive_url, body = await get_page(drive_url, referer=BASE + "/")
+def parse_search(data: Any, query: str) -> list[dict[str, Any]]:
+    entries = [(str(k), v) for k, v in data.items()
+               if isinstance(v, dict) and str(k).isdigit()] if isinstance(data, dict) else []
+    tokens = [t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) > 1]
+    items = []
+    for pid, item in entries:
+        extra = item.get("extra") or {}
+        url = str(item.get("url") or "")
+        title = htmlmod.unescape(str(item.get("title") or "")).strip()
+        slug = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+        try:
+            imdb = float(str(extra.get("imdb")).strip()) if extra.get("imdb") else None
+        except ValueError:
+            imdb = None
+        y = re.search(r"\d{4}", str(extra.get("date") or ""))
+        items.append({
+            "id": int(pid), "title": title, "url": url, "slug": slug,
+            "poster": item.get("img"), "year": int(y.group(0)) if y else None,
+            "imdb": imdb, "runtime": extra.get("runtime"), "genres": extra.get("genres"),
+            "_s": sum(1 for t in tokens if t in f"{title} {slug}".lower()),
+        })
+    items.sort(key=lambda x: x["_s"], reverse=True)
+    for it in items:
+        it.pop("_s", None)
+    return items
+
+
+def rewrite_drive(url: str, js: str) -> str:
+    pairs: dict[str, str] = {}
+    for m in re.finditer(r'search:\[([^\]]*)\]\s*,\s*replace:"([^"]+)"', js):
+        for s in re.findall(r'"([^"]+)"', m.group(1)):
+            pairs[s] = m.group(2)
+    for a, b in (pairs or _SRV).items():
+        if url.startswith(a):
+            url = b + url[len(a):]
+            break
     else:
-        body = body_hint
+        url = url.replace("srilank222", "srilanka2222").replace(
+            "https://tsadsdaas.me/", "http://tdsdfasdaddd.me/")
+    for ext in ("mp4", "mkv"):
+        mk = f".{ext}?bot=cscloud2bot&code="
+        if mk in url:
+            return url.replace(mk, f"?ext={ext}&bot=cscloud2bot&code=")
+        if f".{ext}" in url:
+            return url.replace(f".{ext}", f"?ext={ext}", 1)
+    return url.replace(".zip", "?ext=zip", 1)
 
+
+async def zt_to_drive(zt: str) -> str:
+    body = await get_text(zt, referer=BASE + "/")
+    m = re.search(r'id="link"[^>]*href="([^"]+)"', body)
+    if not m:
+        raise HTTPException(502, "no link on zt page")
+    return rewrite_drive(m.group(1), body)
+
+
+def allowed_drive(url: str) -> bool:
+    return (urlparse(url).hostname or "").lower().endswith("csplayer2.space")
+
+
+# ---------------------------------------------------------------- resolvers
+async def resolve_http(drive_url: str, diag: dict[str, Any] | None = None) -> dict[str, Any]:
+    body = await get_text(drive_url, referer=BASE + "/")
     blobs = blobs_of(body)
     cands = key_candidates(body)
-    player = extract_player_targets(drive_url, body)
     if diag is not None:
-        diag.update(blobs=len(blobs), candidates=len(cands), keys=sorted(cands), player=player)
-
-    if player["direct_matches"]:
-        return {**split_extras(player["direct_matches"][0]), "candidates": player["candidates"]}
-
+        diag.update(blobs=len(blobs), candidates=sorted(cands))
     if not blobs:
-        raise HTTPException(502, {"reason": "no_blobs_or_direct_url", "player": player})
+        raise HTTPException(502, "no download payloads (page changed or IP blocked)")
 
-    parsed = urlparse(drive_url)
-    origin = f"{parsed.scheme}://{parsed.netloc}"
+    origin = "{0.scheme}://{0.netloc}".format(urlparse(drive_url))
     hdrs = {**_XHR, "Content-Type": "text/plain", "Referer": drive_url, "Origin": origin}
 
     async def post(blob: str, key: str, bits: int = 0x80) -> httpx.Response:
@@ -401,8 +431,7 @@ async def resolve_http(drive_url: str, body_hint: str | None = None, diag: dict 
                                  headers={**hdrs, "X-CS-T": probe(key, bits)})
 
     async with _keys_lock:
-        good = None
-        first = None
+        good = first = None
         for hk in dict.fromkeys([_keys["hmac"], *cands]):
             for bits in (0x80, 0x00):
                 r = await post(blobs[0], hk, bits)
@@ -416,13 +445,15 @@ async def resolve_http(drive_url: str, body_hint: str | None = None, diag: dict 
                 if r.status_code == 403:
                     try:
                         e = r.json()
-                    except Exception:  # noqa: BLE001
+                    except Exception:                          # noqa: BLE001
                         e = {}
                     if e.get("e") == "list":
                         raise HTTPException(403, "network blocked by origin")
                     if e.get("e") == "rate":
                         await asyncio.sleep(min(int(e.get("retryAfter", 10)), 12))
                     continue
+                break
+            if good:
                 break
         if not good or first is None:
             raise HTTPException(502, "no valid X-CS-T key")
@@ -436,219 +467,217 @@ async def resolve_http(drive_url: str, body_hint: str | None = None, diag: dict 
         async for field in pb_fields(r.content):
             try:
                 inner = unmangle(field.decode())
-            except Exception:  # noqa: BLE001
+            except Exception:                                  # noqa: BLE001
                 continue
             for ak in aes_keys:
                 try:
                     url = base64.b64decode(aes_decrypt(inner, ak)).decode()
-                except Exception:  # noqa: BLE001
+                except Exception:                              # noqa: BLE001
                     continue
                 if url.startswith("http"):
                     _keys["aes"] = ak
-                    return {**split_extras(url), "candidates": player["candidates"]}
+                    return split_extras(url)
     raise HTTPException(502, "could not decode a direct link")
 
 
-# --------------------------------------------------------------- endpoints
+def _browser_sync(drive_url: str) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True, args=[
+            "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage", "--no-sandbox"])
+        ctx = b.new_context(user_agent=UA, viewport={"width": 1366, "height": 900}, locale="en-US")
+        ctx.add_init_script(
+            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+            "window.__o=[];const _o=window.open;"
+            "window.open=function(u,t,f){window.__o.push(u);return _o.call(window,u,t,f)};")
+        pg = ctx.new_page()
+        try:
+            pg.goto(drive_url, wait_until="domcontentloaded", timeout=45000)
+            pg.wait_for_selector("button.direct-download", timeout=20000)
+            pg.click("button.direct-download", timeout=15000)
+            pg.wait_for_timeout(3500)
+            urls = pg.evaluate("window.__o") or []
+        finally:
+            ctx.close()
+            b.close()
+    if not urls:
+        raise HTTPException(502, "browser got no link")
+    return split_extras(urls[-1])
+
+
+async def _resolve(drive_url: str, strategy: str) -> dict[str, Any]:
+    if drive_url.startswith("https://t.me/") or "telegram" in drive_url:
+        return {"kind": "telegram", "url": drive_url}
+    order = {"http": ["http"], "browser": ["browser"],
+             "auto": ["http", "browser"] if BROWSER else ["http"]}[strategy]
+    errors: list[str] = []
+    for mode in order:
+        try:
+            res = await (resolve_http(drive_url) if mode == "http"
+                         else asyncio.to_thread(_browser_sync, drive_url))
+            return {**res, "kind": "direct", "via": mode,
+                    "expires_in": DIRECT_TTL, "source_page": drive_url}
+        except HTTPException as e:
+            errors.append(f"{mode}: {e.detail}")
+            log.warning("%s failed %s -> %s", mode, drive_url, e.detail)
+        except Exception as e:                                 # noqa: BLE001
+            errors.append(f"{mode}: {type(e).__name__}: {e}")
+            log.exception("%s crashed", mode)
+    raise HTTPException(502, {"errors": errors})
+
+
+def cache_key(target: str) -> str:
+    return "dl:" + re.sub(r"\W+", "", target)[-32:]
+
+
+# ---------------------------------------------------------------- endpoints
 @app.get("/")
 async def root():
-    return {
-        "ok": True,
-        "base": BASE,
-        "browser": BROWSER,
-        "endpoints": ["/health", "/latest", "/search", "/movie", "/dl", "/download", "/debug"],
-    }
+    return {"ok": True, "browser": BROWSER,
+            "endpoints": ["/health", "/latest", "/search", "/movie", "/dl", "/download", "/debug"]}
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "base": BASE, "browser": BROWSER, "keys": dict(_keys)}
+    return {"ok": True, "browser": BROWSER, "keys": dict(_keys)}
+
+
+@app.get("/search")
+async def search(q: str = Query(..., min_length=2), page: int = 1):
+    last = "no results"
+    for cand in normalize_query(q):
+        n = cache.get("nonce")
+        if not n:
+            m = _NONCE.search(await get_text(BASE + "/"))
+            if not m:
+                raise HTTPException(502, "no nonce")
+            n = m.group(1)
+            cache.set("nonce", n, 600)
+        r = await http().get(f"{BASE}/wp-json/zetaflix/search/",
+                             params={"keyword": cand, "nonce": n})
+        if r.status_code == 403:
+            cache.drop("nonce")
+            continue
+        if r.status_code != 200:
+            last = f"search failed ({r.status_code})"
+            continue
+        data = r.json()
+        if isinstance(data, dict) and data.get("error"):
+            cache.drop("nonce")
+            last = str(data["error"])
+            continue
+        items = parse_search(data, q)
+        if items:
+            return {"query": q, "matched_query": cand, "page": page,
+                    "count": len(items), "results": items}
+    if last.startswith("search failed"):
+        raise HTTPException(502, last)
+    return {"query": q, "page": page, "count": 0, "results": []}
 
 
 @app.get("/latest")
 async def latest(page: int = Query(1, ge=1, le=500)):
     url = f"{BASE}/movies/" if page == 1 else f"{BASE}/movies/page/{page}/"
-    try:
-        _, body = await get_page(url)
-    except HTTPException:
-        url = f"{BASE}/movie/" if page == 1 else f"{BASE}/movie/page/{page}/"
-        _, body = await get_page(url)
-    return {"page": page, "results": cards(body)}
-
-
-@app.get("/search")
-async def search(q: str = Query(..., min_length=2), page: int = 1):
-    n = cache.get("nonce")
-    if not n:
-        _, page_html = await get_page(BASE + "/")
-        m = re.search(r'"nonce":"([A-Za-z0-9]{6,20})"', page_html)
-        if not m:
-            raise HTTPException(502, "no nonce")
-        n = m.group(1)
-        cache.set("nonce", n, 600)
-    r = await http().get(f"{BASE}/wp-json/zetaflix/search/", params={"keyword": q, "nonce": n})
-    if r.status_code == 403:
-        cache.drop("nonce")
-        raise HTTPException(502, "nonce rejected - retry")
-    if r.status_code != 200:
-        raise HTTPException(502, f"search failed ({r.status_code})")
-    data = r.json()
-    if isinstance(data, dict) and data.get("error"):
-        cache.drop("nonce")
-        raise HTTPException(502, str(data["error"]))
-    items = []
-    for pid, it in (data.items() if isinstance(data, dict) else []):
-        ex = it.get("extra") or {}
-        items.append({
-            "id": int(pid) if str(pid).isdigit() else pid,
-            "title": htmlmod.unescape(it.get("title", "")),
-            "url": it.get("url"),
-            "poster": it.get("img"),
-            "year": int(ex["date"]) if str(ex.get("date", "")).isdigit() else None,
-            "imdb": ex.get("imdb"),
-            "runtime": ex.get("runtime"),
-            "genres": ex.get("genres"),
-        })
-    return {"page": page, "count": len(items), "results": items}
+    return {"page": page, "results": cards(await get_text(url))}
 
 
 @app.get("/movie")
 async def movie(url: str):
-    if not _host_ok(url, ("cinesubz.lk", "cinesubz.net")):
-        raise HTTPException(400, "must be a cinesubz movie url")
-    final_url, body = await get_page(url)
-    t = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S) or re.search(r"<h3>(.*?)</h3>", body, re.S)
-    return {
-        "url": final_url,
-        "title": htmlmod.unescape(re.sub(r"<[^>]+>", "", t.group(1)).strip()) if t else None,
-        "links": movie_links(BASE, body),
-        "telegram_links": telegram_links(body),
-    }
-
-
-async def _resolve(zt: str, drive: str | None, strategy: str) -> dict[str, Any]:
-    body_hint: str | None = None
-    if drive:
-        drive_url = drive
-    else:
-        info = await zt_to_drive(zt)
-        drive_url = info["url"]
-        body_hint = info.get("html") if _host_ok(drive_url, ("csplayer2.space",)) else None
-
-    if "t.me/" in drive_url or "telegram" in drive_url:
-        return {"kind": "telegram", "url": drive_url}
-
-    try:
-        res = await resolve_http(drive_url, body_hint=body_hint)
-        return {**res, "kind": "direct", "via": "http", "expires_in": DIRECT_TTL, "source_page": drive_url}
-    except HTTPException as e:
-        detail = e.detail if isinstance(e.detail, dict) else {"error": e.detail}
-        player = detail.get("player") or {}
-        if player.get("candidates"):
-            return {
-                "kind": "player_page",
-                "url": player.get("final_page") or drive_url,
-                "candidates": player["candidates"],
-                "via": "http_fallback",
-                "source_page": drive_url,
-            }
-        raise
+    if not url.startswith(BASE + "/"):
+        raise HTTPException(400, "must be a cinesubz.net url")
+    return movie_details(url, await get_text(url))
 
 
 @app.get("/dl")
-async def dl(
-    movie: str,
-    quality: str | None = None,
-    strategy: str = Query("auto", pattern="^(auto|http|browser)$"),
-):
-    if not _host_ok(movie, ("cinesubz.lk", "cinesubz.net")):
-        raise HTTPException(400, "must be a cinesubz movie url")
-    final_url, body = await get_page(movie)
-    links = [x for x in movie_links(BASE, body) if x["zt"]]
+async def dl(movie: str, quality: str | None = None,
+             strategy: str = Query("auto", pattern="^(auto|http|browser)$")):
+    """movie url එකක් දුන්නම කෙළින්ම ඩවුන්ලෝඩ් ලින්ක් එක."""
+    if not movie.startswith(BASE + "/"):
+        raise HTTPException(400, "movie must be a cinesubz.net url")
+
+    details = movie_details(movie, await get_text(movie))
+    links = [x for x in details["links"] if x.get("zt")]
     if not links:
-        tg = telegram_links(body)
-        if tg:
-            return {"kind": "telegram", "url": tg[0], "telegram_links": tg}
-        raise HTTPException(404, "no links on that page")
+        if details["telegram_links"]:
+            return {"kind": "telegram", "url": details["telegram_links"][0],
+                    "telegram_links": details["telegram_links"]}
+        raise HTTPException(404, "no download links on that page")
 
     want = (quality or "").lower()
     if want:
-        links.sort(key=lambda x: want not in (x["quality"] or "").lower())
+        links.sort(key=lambda x: want not in (x.get("quality") or "").lower())
     else:
         rank = {q: i for i, q in enumerate(QUALITIES)}
-        links.sort(key=lambda x: rank.get(x["quality"] or "", 99))
+        links.sort(key=lambda x: rank.get(x.get("quality") or "", 99))
 
-    last: Exception | None = None
-    for cand in links:
-        key = "dl:" + re.sub(r"\W+", "", cand["zt"])[-24:]
-        hit = cache.get(key)
-        if hit:
-            return {**hit, "cached": True}
+    last_err: HTTPException | None = None
+    for item in links:
+        key = cache_key(item["zt"])
+
+        async def compute(target: str = item["zt"]) -> dict[str, Any]:
+            return await _resolve(await zt_to_drive(target), strategy)
+
         try:
-            res = await _resolve(cand["zt"], None, strategy)
+            result, cached = await cache.get_or_compute(key, DIRECT_TTL, compute)
         except HTTPException as e:
-            last = e
+            last_err = e
             continue
-        out = {
-            **res,
-            "quality": cand["quality"],
-            "size": cand["size"],
-            "label": cand["label"],
-            "movie": final_url,
-            "cached": False,
-        }
-        cache.set(key, out, DIRECT_TTL)
-        cache.sweep()
-        return out
-    if isinstance(last, HTTPException):
-        raise last
+        return {**result, "quality": item.get("quality"), "size": item.get("size"),
+                "label": item.get("label"), "movie": movie, "cached": cached}
+
+    if last_err is not None:
+        raise last_err
     raise HTTPException(502, "all qualities failed")
 
 
 @app.get("/download")
-async def download(
-    zt: str | None = None,
-    drive: str | None = None,
-    movie: str | None = None,
-    quality: str | None = None,
-    strategy: str = Query("auto", pattern="^(auto|http|browser)$"),
-):
+async def download(zt: str | None = None, drive: str | None = None,
+                   movie: str | None = None, quality: str | None = None,
+                   strategy: str = Query("auto", pattern="^(auto|http|browser)$")):
     if movie and not zt and not drive:
         return await dl(movie=movie, quality=quality, strategy=strategy)
     if zt:
-        if "/zt-link" not in zt:
+        if not zt.startswith(BASE + "/zt-links/"):
             raise HTTPException(400, "bad zt url")
-        target = zt
+        target, direct = zt, None
     elif drive:
-        if not _host_ok(drive, ("csplayer2.space",)):
+        if not allowed_drive(drive):
             raise HTTPException(400, "bad drive url")
-        target = drive
+        target, direct = drive, drive
     else:
         raise HTTPException(400, "give ?movie=, ?zt= or ?drive=")
 
-    key = "dl:" + re.sub(r"\W+", "", target)[-24:]
-    hit = cache.get(key)
-    if hit:
-        return {**hit, "cached": True}
-    res = await _resolve(zt or "", drive, strategy)
-    cache.set(key, res, DIRECT_TTL)
-    return {**res, "cached": False}
+    key = cache_key(target)
+
+    async def compute() -> dict[str, Any]:
+        return await _resolve(direct or await zt_to_drive(target), strategy)
+
+    result, cached = await cache.get_or_compute(key, DIRECT_TTL, compute)
+    return {**result, "cached": cached}
 
 
 @app.get("/debug")
-async def debug(url: str):
-    final_url, body = await get_page(url, referer=BASE + "/")
-    diag: dict[str, Any] = {
-        "input": url,
-        "final_url": final_url,
-        "html_len": len(body),
-        "zt_links": movie_links(BASE, body),
-        "telegram_links": telegram_links(body),
-        "player": extract_player_targets(final_url, body),
-    }
-    if _host_ok(final_url, ("csplayer2.space",)):
+async def debug(drive: str):
+    """fail වෙනවා නම් හේතුව පෙන්නනවා."""
+    if not allowed_drive(drive):
+        raise HTTPException(400, "bad drive url")
+    diag: dict[str, Any] = {"drive": drive}
+    try:
+        r = await http().get(drive, headers={**_NAV, "Referer": BASE + "/"})
+        diag.update(status=r.status_code, cf_ray=r.headers.get("cf-ray"),
+                    html_len=len(r.text), buttons=len(re.findall("direct-download", r.text)))
         try:
-            diag["resolved"] = await resolve_http(final_url, body_hint=body, diag=diag)
+            diag["resolved"] = await resolve_http(drive, diag)
         except HTTPException as e:
             diag["resolve_error"] = e.detail
+    except Exception as e:                                     # noqa: BLE001
+        diag["fatal"] = f"{type(e).__name__}: {e}"
     return diag
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("main:app", host="0.0.0.0", port=PORT)
