@@ -1,5 +1,5 @@
 """
-CineSubz API v6.1 (Full Trace + JS Context Edition) — single file.
+CineSubz API v6.2 (Path-Concat API Edition) — single file.
 
   GET /dl?movie=<url>&trace=1&strategy=auto
   GET /trace?movie=<url>
@@ -26,7 +26,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import httpx
 from Crypto.Cipher import AES
@@ -73,7 +73,7 @@ _NAV = {
     "sec-fetch-user": "?1",
 }
 _XHR = {
-    "Accept": "*/*",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
     "sec-ch-ua": _NAV["sec-ch-ua"],
     "sec-ch-ua-mobile": "?0",
@@ -173,7 +173,7 @@ async def lifespan(_: FastAPI):
     await _client.aclose()
 
 
-app = FastAPI(title="CineSubz API", version="6.1-master-trace", lifespan=lifespan)
+app = FastAPI(title="CineSubz API", version="6.2-path-concat", lifespan=lifespan)
 
 
 def http() -> httpx.AsyncClient:
@@ -705,74 +705,105 @@ def _extract_urls_from_payload(obj: Any) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def _parse_download_api_response(resp_text: str) -> dict[str, Any] | None:
+    try:
+        data = httpx.Response(200, text=resp_text).json()
+    except Exception:  # noqa: BLE001
+        data = None
+
+    urls = _extract_urls_from_payload(data if data is not None else resp_text)
+    media = [
+        u for u in urls
+        if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare", "download"))
+    ]
+    if media:
+        out = split_extras(media[0])
+        if isinstance(data, dict):
+            extra_mirrors = data.get("mirrors") or data.get("links") or []
+            if isinstance(extra_mirrors, list):
+                for m in extra_mirrors:
+                    if isinstance(m, str) and m.startswith("http") and m not in out["mirrors"]:
+                        out["mirrors"].append(m)
+            if data.get("filename"):
+                out["filename"] = data["filename"]
+            if data.get("size"):
+                out["size"] = data["size"]
+        return out
+    return None
+
+
 async def _try_api_download_data(
     endpoints: list[str],
     final_drive: str,
     trace: TraceLog | None = None,
 ) -> dict[str, Any] | None:
     parsed = urlparse(final_drive)
-    qs = parse_qs(parsed.query)
-    code = (qs.get("code") or [None])[0]
-    ext = (qs.get("ext") or ["mp4"])[0]
     origin = site_origin(final_drive)
+    current_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
 
-    candidates: list[str] = []
+    # Exact JS pattern from page: '/api/download-data' + window.location.pathname + window.location.search
+    concat_urls: list[str] = []
+    base_api = PROBE_URL_OVERRIDE or f"{origin}/api/download-data"
+    base_api = base_api.rstrip("/")
+    concat_urls.append(f"{base_api}{current_path}")
+    concat_urls.append(f"{base_api}/{current_path.lstrip('/')}")
+
     for ep in endpoints[:4]:
-        for c in (ep, urljoin(final_drive, ep.lstrip("/")), urljoin(origin + "/", ep.lstrip("/"))):
-            if c and c not in candidates:
-                candidates.append(c)
+        ep_clean = ep.rstrip("/")
+        for cand in (f"{ep_clean}{current_path}", f"{ep_clean}/{current_path.lstrip('/')}"):
+            if cand not in concat_urls:
+                concat_urls.append(cand)
 
-    payloads = [
-        {"url": final_drive, "path": parsed.path, "ext": ext},
-        {"file": parsed.path, "code": code},
-        {"path": parsed.path},
-    ]
     hdrs = {**_XHR, "Referer": final_drive, "Origin": origin}
     probes: list[dict[str, Any]] = []
 
-    for ep in candidates[:6]:
-        for body_json in payloads:
-            try:
-                t0 = time.monotonic()
-                r = await http().post(ep, json=body_json, headers=hdrs, timeout=12.0)
-                ms = round((time.monotonic() - t0) * 1000, 1)
-                probes.append({
-                    "ep": ep,
-                    "method": "POST",
-                    "status": r.status_code,
-                    "bytes": len(r.content),
-                    "ms": ms,
-                    "body": r.text[:140],
-                })
-                if r.status_code == 200:
-                    urls: list[str] = []
-                    try:
-                        urls = _extract_urls_from_payload(r.json())
-                    except Exception:  # noqa: BLE001
-                        urls = _extract_urls_from_payload(r.text)
-                    media = [u for u in urls if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare"))]
-                    if media:
-                        if trace:
-                            trace.add("api_download_data_hit", ep=ep, url=media[0], probes=probes[-6:])
-                        return split_extras(media[0])
-            except Exception as e:  # noqa: BLE001
-                probes.append({"ep": ep, "error": str(e)})
+    for target in concat_urls[:8]:
         try:
-            r = await http().get(ep, params={"url": final_drive}, headers=hdrs, timeout=12.0)
+            t0 = time.monotonic()
+            r = await http().get(target, headers=hdrs, timeout=15.0)
+            ms = round((time.monotonic() - t0) * 1000, 1)
             probes.append({
-                "ep": ep,
+                "ep": target,
                 "method": "GET",
                 "status": r.status_code,
                 "bytes": len(r.content),
-                "body": r.text[:140],
+                "ms": ms,
+                "body": r.text[:220],
             })
             if r.status_code == 200:
-                urls = _extract_urls_from_payload(r.text)
-                media = [u for u in urls if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev", "cloudflare"))]
-                if media:
+                parsed_res = _parse_download_api_response(r.text)
+                if parsed_res:
                     if trace:
-                        trace.add("api_download_data_hit_get", ep=ep, url=media[0])
-                    return split_extras(media[0])
+                        trace.add("api_download_data_hit", ep=target, result=parsed_res, probes=probes[-6:])
+                    return parsed_res
+        except Exception as e:  # noqa: BLE001
+            probes.append({"ep": target, "method": "GET", "error": str(e)})
+
+    # Fallback query / POST variations
+    qs = parse_qs(parsed.query)
+    code = (qs.get("code") or [None])[0]
+    ext = (qs.get("ext") or ["mp4"])[0]
+    for target in (base_api, *endpoints[:2]):
+        try:
+            r = await http().get(target, params={"url": final_drive, "path": parsed.path, "ext": ext}, headers=hdrs, timeout=12.0)
+            probes.append({"ep": target, "method": "GET_Q", "status": r.status_code, "bytes": len(r.content), "body": r.text[:160]})
+            if r.status_code == 200:
+                parsed_res = _parse_download_api_response(r.text)
+                if parsed_res:
+                    if trace:
+                        trace.add("api_download_data_hit_q", ep=target, result=parsed_res)
+                    return parsed_res
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            r = await http().post(target, json={"url": final_drive, "path": parsed.path, "code": code, "ext": ext}, headers=hdrs, timeout=12.0)
+            probes.append({"ep": target, "method": "POST", "status": r.status_code, "bytes": len(r.content), "body": r.text[:160]})
+            if r.status_code == 200:
+                parsed_res = _parse_download_api_response(r.text)
+                if parsed_res:
+                    if trace:
+                        trace.add("api_download_data_hit_post", ep=target, result=parsed_res)
+                    return parsed_res
         except Exception:  # noqa: BLE001
             pass
 
@@ -820,7 +851,15 @@ async def resolve_http(
             probe_targets=probe_targets[:5],
         )
 
-    # Tier 1: Legacy hex blob + HMAC/AES protobuf
+    # Tier 1: Path-concatenated /api/download-data (current JS flow)
+    api_endpoints = [u for u in (PROBE_URL_OVERRIDE, *discovered_eps) if u]
+    if not api_endpoints:
+        api_endpoints = [urljoin(site_origin(final_drive), "/api/download-data")]
+    api_hit = await _try_api_download_data(api_endpoints, final_drive, trace=trace)
+    if api_hit:
+        return api_hit
+
+    # Tier 2: Legacy hex blob + HMAC/AES protobuf
     if blobs:
         hdrs = {
             **_XHR,
@@ -904,21 +943,12 @@ async def resolve_http(
                                     trace.add("decoded_direct_url", blob_index=idx, aes_key=ak, url=url)
                                 return split_extras(url)
 
-    # Inline JS context around download-data / fetch / api for debugging
     js_ctx = [
         re.sub(r"\s+", " ", m.group(0))[:450]
         for m in re.finditer(r".{0,140}(?:download-data|fetch\(|axios).{0,260}", body, re.I | re.S)
     ][:3]
     if trace:
         trace.add("js_context_download_data", matches=js_ctx)
-
-    # Tier 2: Discovered /api/download-data probes
-    api_endpoints = [u for u in (PROBE_URL_OVERRIDE, *discovered_eps) if u]
-    if not api_endpoints:
-        api_endpoints = [urljoin(site_origin(final_drive), "/api/download-data")]
-    api_hit = await _try_api_download_data(api_endpoints, final_drive, trace=trace)
-    if api_hit:
-        return api_hit
 
     # Tier 3: Direct media hints inside HTML
     media_hints = [u for u in direct_hints if any(k in u.lower() for k in (".mp4", ".mkv", ".zip", "r2.dev"))]
@@ -1051,7 +1081,7 @@ async def _resolve_cached(
 async def root():
     return {
         "ok": True,
-        "version": "6.1-master-trace",
+        "version": "6.2-path-concat",
         "base": BASE,
         "proxy_enabled": bool(PROXY_URL),
         "browser": BROWSER,
@@ -1063,7 +1093,7 @@ async def root():
 async def health():
     return {
         "ok": True,
-        "version": "6.1-master-trace",
+        "version": "6.2-path-concat",
         "base": BASE,
         "probe_override": PROBE_URL_OVERRIDE or None,
         "proxy_enabled": bool(PROXY_URL),
