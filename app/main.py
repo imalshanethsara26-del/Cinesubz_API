@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.7  —  single file (app/main.py)
+CineSubz API v8.8 — fixed resolver (app/main.py)
 movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
-      -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
-Deps: fastapi uvicorn httpx cachetools pycryptodome
+      -> CS probe (X-CS-T = bits.ms.HMAC) -> page's own protobuf+AES decoder (via quickjs) -> R2 URL
+
+Deps:
+    pip install fastapi uvicorn httpx cachetools pycryptodome quickjs
+
+NOTE:
+  - Pycryptodome is optional now for decoding (page JS runs inside quickjs),
+    but keeping it doesn't hurt.
+  - quickjs.Context is created per page load inside a single coroutine (no cross-thread sharing).
 """
 import os, re, json, time, hmac, random, base64, hashlib, asyncio
 from urllib.parse import quote, unquote, urlsplit
-from typing import Any, Optional, Callable
+from typing import Any, Callable, Optional
 
 import httpx
 from fastapi import FastAPI, Query
@@ -16,12 +23,9 @@ from fastapi.responses import JSONResponse, HTMLResponse
 from cachetools import TTLCache
 
 try:
-    from Crypto.Cipher import AES
-    from Crypto.Util.Padding import unpad
-    _AES = "pycryptodome"
-except Exception:                                    # pragma: no cover
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    _AES = "cryptography"
+    import quickjs
+except ImportError as e:                                # pragma: no cover
+    raise RuntimeError("Install quickjs first: pip install quickjs") from e
 
 BASE = "https://cinesubz.net"
 HOSTS_OK = ("cinesubz.net", "cinesubz.lk", "cinesubz.co", "csplayer2.space")
@@ -36,11 +40,16 @@ PROXIES = (
     ("corsproxy", "https://corsproxy.io/?url="),
 )
 
+DEFAULT_CJS_URL = "https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.2.0/crypto-js.min.js"
+DEFAULT_PB_URL = "https://cdn.jsdelivr.net/npm/protobufjs@7.2.5/dist/protobuf.min.js"
+JS_PROBE_BITS = (0, 0x80)     # never set 0x100 -> server flags as {"e":"auto"} bot
+PROBE_BATCH = 4
+
 BASE_HEADERS = {
     "user-agent": UA,
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "accept-language": "en-US,en;q=0.9,si;q=0.8",
-    "accept-encoding": "gzip, deflate, br",
+    "accept-encoding": "gzip, deflate",
     "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
@@ -55,7 +64,7 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.7.0")
+app = FastAPI(title="CineSubz API", version="8.8.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -63,7 +72,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 def _new_client(bare: bool = False) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=True, timeout=httpx.Timeout(40.0, connect=12.0),
-        http2=not bare, headers={} if bare else BASE_HEADERS,
+        http2=False, headers={} if bare else BASE_HEADERS,
         limits=httpx.Limits(max_connections=24),
     )
 
@@ -186,201 +195,19 @@ async def _race(client, url, ok: Callable[[str], Any]):
     return best[0], best[1], tried
 
 
-# --------------------------------------------------------------------------- deobfuscation
-def _unescape(s: str) -> str:
-    def rep(m):
-        t = m.group(1)
-        if t[0] == "x":
-            try:
-                return chr(int(t[1:], 16))
-            except Exception:
-                return ""
-        return {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'",
-                '"': '"', "0": "\0"}.get(t[0], t)
-    return re.sub(r"\\(x[0-9a-fA-F]{2}|.)", rep, s)
-
-
-def _eval_expr(expr: str, arr: list, base: int):
-    """Evaluate the checksum expression with JS parseInt semantics."""
-    def sub(m):
-        i = int(m.group(1), 16) - base
-        if not (0 <= i < len(arr)):
-            return "0"
-        mm = re.match(r"\s*(-?\d+)", arr[i] or "")
-        return mm.group(1) if mm else "0"
-    s = re.sub(r"parseInt\(\w+\((0x[0-9a-fA-F]+)\)\)", sub, expr)
-    s = s.replace("parseInt", "int")
-    try:
-        return eval(s, {"__builtins__": {}}, {})
-    except Exception:
-        return None
-
-
-def _resolve_array(js: str):
-    """Rebuild the rotated string table exactly like the page does."""
-    m = re.search(r"function (\w+)\(\)\{const \w+=\[((?:'(?:[^'\\]|\\.)*'\s*,?\s*)+)\];", js, re.S)
-    if not m:
-        return None, None, False
-    fn = m.group(1)
-    arr = [_unescape(x) for x in re.findall(r"'((?:[^'\\]|\\.)*)'", m.group(2))]
-    mb = re.search(r"=\w+-0x([0-9a-fA-F]+);", js[m.end():m.end() + 400])
-    base = int(mb.group(1), 16) if mb else 0
-    tail = js[m.end():]
-    mt = re.search(r"\(" + re.escape(fn) + r",(0x[0-9a-fA-F]+)\)\)", tail)
-    mr = re.search(r"while\(!!\[\]\)\{try\{const \w+=([^;]+);if\(\w+===", tail)
-    if not (mt and mr):
-        return arr, base, False
-    target, expr = int(mt.group(1), 16), mr.group(1)
-    for _ in range(len(arr) + 4):
-        if _eval_expr(expr, arr, base) == target:
-            return arr, base, True
-        arr.append(arr.pop(0))
-    return arr, base, False
-
-
-def _probe_keys(js: str):
-    arr, base, ok = _resolve_array(js)
-    pks, xorkeys, aeskeys = [], [], []
-    if arr is not None and base is not None:
-        m = re.search(r"csPk\s*=\s*\w+\((0x[0-9a-fA-F]+)\)", js)
-        if m:
-            i = int(m.group(1), 16) - base
-            for off in (0, 1, -1, 2, -2):
-                j = i + off
-                if 0 <= j < len(arr) and arr[j] and arr[j] not in pks:
-                    pks.append(arr[j])
-        m = re.search(r"_aa4abd1df7\(_d55720b6e3\([^)]*\),\w+\((0x[0-9a-fA-F]+)\)\)", js)
-        if m:
-            i = int(m.group(1), 16) - base
-            if 0 <= i < len(arr):
-                xorkeys.insert(0, arr[i])
-        xorkeys += [s for s in arr if re.fullmatch(r"[A-Za-z0-9]{8,24}", s or "")]
-    aeskeys = re.findall(r"decrypt\(\w+,'([A-Za-z0-9]{12,40})'\)", js)
-    aeskeys += re.findall(r"decrypt\([^,']*,'([A-Za-z0-9]{12,40})'\)", js)
-
-    def uniq(seq, cap):
-        out = []
-        for s in seq:
-            if s and s not in out:
-                out.append(s)
-        return out[:cap]
-    return uniq(pks, 3), uniq(xorkeys, 14), uniq(aeskeys, 4), ok
-
-
 PAYLOAD_RE = re.compile(r"data\s*:\s*['\"]([0-9a-fA-F]{100,})['\"]")
-PAYLOAD_ANY = re.compile(r"\b(0a9[0-9a-fA-F]{150,})\b")
+PAYLOAD_ANY = re.compile(r"\b(0a9[0-9a-fA-F]{150,})")
 
 
 def _payloads(html: str):
-    found = [m.group(1) for m in PAYLOAD_RE.finditer(html)]
-    if not found:
-        found = [m.group(1) for m in PAYLOAD_ANY.finditer(html)]
+    found = [m.group(1) for m in PAYLOAD_RE.finditer(html or "")]
+    found += [m.group(1) for m in PAYLOAD_ANY.finditer(html or "")]
     out = []
     for p in found:
         p = p.lower()
         if len(p) % 2 == 0 and p not in out:
             out.append(p)
-    return out[:10]
-
-
-# --------------------------------------------------------------------------- crypto
-def _read_varint(b, i):
-    shift = val = 0
-    while i < len(b):
-        c = b[i]; i += 1
-        val |= (c & 0x7F) << shift
-        if not c & 0x80:
-            return val, i
-        shift += 7
-        if shift > 35:
-            break
-    return None, i
-
-
-def _pb_fields(buf, depth=0):
-    out, i = [], 0
-    while i < len(buf):
-        tag = buf[i]; i += 1
-        if tag == 0:
-            break
-        wt = tag & 7
-        if wt == 2:
-            ln, i = _read_varint(buf, i)
-            if not ln or i + ln > len(buf):
-                break
-            val = buf[i:i + ln]; i += ln
-            out.append(val)
-            if depth < 2:
-                out.extend(_pb_fields(val, depth + 1))
-        elif wt == 0:
-            _, i = _read_varint(buf, i)
-        elif wt == 5:
-            i += 4
-        elif wt == 1:
-            i += 8
-        else:
-            break
-    return out
-
-
-def _unmangle(hexstr: str, key: str):
-    rev = hexstr[::-1]
-    out = bytearray()
-    for i in range(0, len(rev) - 1, 2):
-        try:
-            b = int(rev[i:i + 2], 16)
-        except ValueError:
-            b = 0
-        out.append(b ^ ord(key[(i // 2) % len(key)]))
-    return out.decode("latin-1", "ignore")
-
-
-def _openssl(data: bytes, password: bytes):
-    if not data.startswith(b"Salted__") or len(data) < 32:
-        return None
-    salt, ct = data[8:16], data[16:]
-    d, prev = b"", b""
-    while len(d) < 48:
-        prev = hashlib.md5(prev + password + salt).digest()
-        d += prev
-    key, iv = d[:32], d[32:48]
-    try:
-        if _AES == "pycryptodome":
-            pt = AES.new(key, AES.MODE_CBC, iv).decrypt(ct)
-        else:
-            dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-            pt = dec.update(ct) + dec.finalize()
-        return unpad(pt, 16)
-    except Exception:
-        return None
-
-
-def _try_decrypt(candidate: str, aeskeys) -> Optional[str]:
-    if not candidate:
-        return None
-    variants = []
-    if re.fullmatch(r"[0-9a-fA-F]{60,}", candidate):
-        variants.append(("hex", candidate))
-    if "U2FsdGVkX1" in candidate:
-        variants.append(("b64", candidate[candidate.index("U2FsdGVkX1"):]))
-    for kind, val in variants:
-        for xk in (aeskeys if kind == "hex" else [None]):
-            body = _unmangle(val, xk) if xk else val
-            try:
-                raw = base64.b64decode(body, validate=False)
-            except Exception:
-                continue
-            for ak in aeskeys:
-                pt = _openssl(raw, ak.encode())
-                if not pt:
-                    continue
-                try:
-                    url = base64.b64decode(pt, validate=False).decode("utf-8", "ignore").strip()
-                except Exception:
-                    continue
-                if url.startswith("http") or url.startswith("/"):
-                    return url
-    return None
+    return out[:40]
 
 
 def _clean_url(u: str):
@@ -396,58 +223,262 @@ def _clean_url(u: str):
     return u, mirrors, safe
 
 
-# --------------------------------------------------------------------------- probe
-BITS = [0x98, 0x80, 0x18, 0x00, 0x10, 0x08]
+# --------------------------------------------------------------------------- live JS decoder
+# Site rotates string-table, helper names, unmangle order/params and AES key on every load.
+# So we run the page's OWN protobuf + CryptoJS + decode function inside an embedded JS VM.
+_JS_POLYFILL = r"""
+globalThis.self = globalThis;
+if (typeof window === 'undefined') globalThis.window = globalThis;
+if (typeof atob === 'undefined') {
+  globalThis.atob = function(input) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var s = String(input).replace(/[^A-Za-z0-9+/=]/g, '');
+    var out = '';
+    for (var i = 0; i < s.length; i += 4) {
+      var a = chars.indexOf(s[i]), b = chars.indexOf(s[i+1]);
+      var c = chars.indexOf(s[i+2]), d = chars.indexOf(s[i+3]);
+      var n = (a << 18) | ((b & 63) << 12) | ((c & 63) << 6) | (d & 63);
+      out += String.fromCharCode((n >> 16) & 255);
+      if (s[i+2] !== '=') out += String.fromCharCode((n >> 8) & 255);
+      if (s[i+3] !== '=') out += String.fromCharCode(n & 255);
+    }
+    return out;
+  };
+}
+if (typeof TextDecoder === 'undefined') {
+  globalThis.TextDecoder = function(){};
+  globalThis.TextDecoder.prototype.decode = function(bytes) {
+    var out = '', i = 0;
+    while (i < bytes.length) {
+      var c = bytes[i++];
+      if (c < 128) out += String.fromCharCode(c);
+      else if (c < 224) { out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63)); }
+      else if (c < 240) { out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63)); }
+      else { out += String.fromCharCode(((c & 7) << 18) | ((bytes[i++] & 63) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63)); }
+    }
+    return out;
+  };
+}
+"""
+
+_JS_CALL_TMPL = (
+    "(function(b){try{var s=atob(b),u=new Uint8Array(s.length);"
+    "for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);"
+    "return __decodeResp(u);}catch(e){return '';}})(%s)"
+)
+_JS_KEYWORDS = {'if', 'for', 'while', 'switch', 'catch', 'function', 'return', 'new', 'typeof'}
+
+_JS_LIBS: Optional[tuple[str, str]] = None
+_JS_LIBS_LOCK = asyncio.Lock()
 
 
-def _probe_header(bits: int, pk: str) -> str:
-    ms = random.randint(150, 2800)
-    msg = f"{bits}.{ms}"
-    sig = hmac.new(pk.encode(), msg.encode(), hashlib.sha256).hexdigest()[:20]
-    return f"{msg}.{sig}"
+async def _get_js_libs(html: str) -> tuple[str, str]:
+    global _JS_LIBS
+    if _JS_LIBS is not None:
+        return _JS_LIBS
+    async with _JS_LIBS_LOCK:
+        if _JS_LIBS is not None:
+            return _JS_LIBS
+        srcs = re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html or "", re.I)
+        cjs_url = next((u for u in srcs if "crypto-js" in u), DEFAULT_CJS_URL)
+        pb_url = next((u for u in srcs if "protobuf" in u), DEFAULT_PB_URL)
+        if cjs_url.startswith("//"):
+            cjs_url = "https:" + cjs_url
+        if pb_url.startswith("//"):
+            pb_url = "https:" + pb_url
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as c:
+            rc, rp = await asyncio.gather(c.get(cjs_url), c.get(pb_url))
+        _JS_LIBS = (rc.text, rp.text)
+        return _JS_LIBS
+
+
+def _extract_balanced(js: str, start: int):
+    depth, in_s, esc = 0, None, False
+    i = start
+    while i < len(js):
+        c = js[i]
+        if in_s:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == in_s:
+                in_s = None
+        else:
+            if c in "'\"":
+                in_s = c
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return js[start:i + 1], i + 1
+        i += 1
+    raise ValueError("unbalanced braces")
+
+
+def _extract_fn(js: str, sig_start: int):
+    b = js.index("{", sig_start)
+    _, end = _extract_balanced(js, b)
+    return js[sig_start:end], end
+
+
+def _build_js_decoder(html: str, cjs_src: str, pb_src: str):
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html or "", re.S | re.I)
+    cands = [s for s in scripts if "csPk" in s and "base64ToUtf8(decrypt(" in s]
+    if not cands:
+        raise RuntimeError("probe decoder script not found on landing page")
+    mjs = max(cands, key=len)
+
+    m = re.search(r"function (\w+)\(\)\{(?:var|const|let) \w+=\[", mjs)
+    if not m:
+        raise RuntimeError("string array fn not found")
+    arr_name = m.group(1)
+    arr_src, _ = _extract_fn(mjs, m.start())
+
+    dm = re.search(r"function (\w+)\(\w+,\w+\)\{(?:var|const|let) \w+=" + re.escape(arr_name) + r"\(\);", mjs)
+    if not dm:
+        raise RuntimeError("string decoder fn not found")
+    dec_name = dm.group(1)
+    dec_src, _ = _extract_fn(mjs, dm.start())
+
+    cm = re.search(r"\(" + re.escape(arr_name) + r",(0x[0-9a-fA-F]+)\)", mjs)
+    if not cm:
+        raise RuntimeError("array rotation call not found")
+    iife_start = mjs.rfind("(function(", 0, cm.start())
+    iife_src = mjs[iife_start:cm.end()] + ",0)"
+
+    ctx = quickjs.Context()
+    ctx.eval(_JS_POLYFILL)
+    ctx.eval("var module = undefined; var exports = undefined;")
+    ctx.eval(cjs_src)
+    ctx.eval(pb_src)
+    ctx.eval(arr_src + "\n" + dec_src + "\n" + iife_src + ";")
+
+    # resolve all local/global aliases of decoder and bind them on globalThis
+    pairs = re.findall(r"(?<![.\w])(\w+)\s*=\s*(\w+)\b(?!\s*[=>])", mjs)
+    aliases = {dec_name}
+    changed = True
+    while changed:
+        changed = False
+        for a, b in pairs:
+            if b in aliases and a not in aliases and not a.isdigit():
+                aliases.add(a)
+                changed = True
+    for a in aliases:
+        if a != dec_name:
+            ctx.eval(f"var {a} = {dec_name};")
+
+    cm2 = re.search(r"csPk\s*=\s*([^,;\n]+)", mjs)
+    cs_pk = ctx.eval(cm2.group(1).strip()) if cm2 else None
+
+    for fname in ("base64ToUtf8", "decrypt"):
+        fm = re.search(r"\bfunction\s+" + fname + r"\([^)]*\)\{", mjs)
+        if not fm:
+            raise RuntimeError(f"{fname} fn missing")
+        fsrc, _ = _extract_fn(mjs, fm.start())
+        ctx.eval(f"globalThis.{fname} = ({fsrc});")
+
+    resp_name = resp_src = None
+    for fm in re.finditer(r"function (\w+)\(\w+\)\{", mjs):
+        src, _ = _extract_fn(mjs, fm.start())
+        if "base64ToUtf8(decrypt(" in src and "return " in src:
+            resp_name, resp_src = fm.group(1), src
+            break
+    if not resp_src:
+        raise RuntimeError("response decode fn missing")
+
+    pvm = re.search(r"(?<![.\w])(\w+)\s*=\s*protobuf(?:\[|\.)", mjs)
+    if not pvm:
+        raise RuntimeError("protobuf schema var not found")
+    proto_var = pvm.group(1)
+    eq_end = mjs.index("=", pvm.start()) + 1
+    semi = mjs.index(";", eq_end)
+    proto_expr = mjs[eq_end:semi]
+
+    idents = set(re.findall(r"(?<![.\w])(\w+)\s*\(", resp_src))
+    for hn in idents - _JS_KEYWORDS:
+        if ctx.eval(f"typeof {hn} === 'function'"):
+            continue
+        m1 = re.search(r"(?<![.\w])" + re.escape(hn) + r"\s*=\s*function\([^)]*\)\{", mjs)
+        m2 = re.search(r"\bfunction\s+" + re.escape(hn) + r"\([^)]*\)\{", mjs)
+        if m1:
+            hsrc, _ = _extract_fn(mjs, m1.start())
+            ctx.eval(f"globalThis.{hn} = ({hsrc[hsrc.index('function'):]});")
+        elif m2:
+            hsrc, _ = _extract_fn(mjs, m2.start())
+            ctx.eval(f"globalThis.{hn} = ({hsrc});")
+
+    ctx.eval(f"globalThis.{proto_var} = ({proto_expr});")
+    ctx.eval(f"globalThis.__decodeResp = ({resp_src});")
+    if not isinstance(cs_pk, str) or not cs_pk:
+        raise RuntimeError("csPk resolve failed")
+    return cs_pk, ctx
+
+
+def _decode_with_js(ctx, content: bytes) -> Optional[str]:
+    b64 = base64.b64encode(content).decode()
+    try:
+        u = ctx.eval(_JS_CALL_TMPL % json.dumps(b64))
+    except Exception:
+        return None
+    if isinstance(u, str) and (u.startswith("http://") or u.startswith("https://") or u.startswith("/")):
+        return u
+    return None
 
 
 async def _probe_page(client, page_url, html, trace):
-    pks, xorkeys, aeskeys, rot_ok = _probe_keys(html)
-    payloads = _payloads(html)
-    trace.append({"step": "probe_scan", "pks": pks, "rot_ok": rot_ok,
-                  "payloads": len(payloads), "xor_keys": len(xorkeys),
-                  "aes_keys": len(aeskeys)})
-    if not pks or not payloads:
+    try:
+        cjs_src, pb_src = await _get_js_libs(html)
+        cs_pk, ctx = _build_js_decoder(html, cjs_src, pb_src)
+    except Exception as e:
+        trace.append({"step": "js_build_err", "err": str(e)})
         return None
-    aeskeys = aeskeys or ["NMa97nmUu1C4PE04H6n7rSCk"]
+
+    payloads = _payloads(html)
+    trace.append({"step": "probe_scan", "payloads": len(payloads)})
+    if not payloads:
+        return None
 
     origin = f"{urlsplit(page_url).scheme}://{urlsplit(page_url).netloc}"
-    for pk in pks:
-        for bits in BITS:
-            for p in payloads:
-                hdr = _probe_header(bits, pk)
+    found: list[str] = []
+
+    for bits in JS_PROBE_BITS:
+        for start in range(0, len(payloads), PROBE_BATCH):
+            batch = list(enumerate(payloads))[start:start + PROBE_BATCH]
+
+            async def _post(item):
+                idx, p = item
+                ms = random.randint(150, 2800)
+                msg = f"{bits}.{ms}"
+                sig = hmac.new(cs_pk.encode(), msg.encode(), hashlib.sha256).hexdigest()[:20]
                 try:
                     r = await fetch(
                         client, page_url, method="POST", referer=page_url, attempts=2,
-                        extra={"content-type": "application/octet-stream", "x-cs-t": hdr,
+                        extra={"content-type": "application/octet-stream", "x-cs-t": f"{msg}.{sig}",
                                "origin": origin, "accept": "*/*",
                                "sec-fetch-dest": "empty", "sec-fetch-mode": "cors"},
                         data=bytes.fromhex(p))
+                    return idx, r.status_code, r.content
                 except Exception as e:
-                    trace.append({"step": "probe_err", "pk": pk, "bits": bits, "err": str(e)})
+                    return idx, -1, str(e)[:120].encode()
+
+            results = await asyncio.gather(*(_post(it) for it in batch))
+            for idx, status, body in sorted(results, key=lambda x: x[0]):
+                if status != 200 or not body or body[:1] in (b"{", b"["):
+                    trace.append({"step": "probe_skip", "pi": idx, "bits": bits, "status": status})
                     continue
-                if r.status_code == 401:
-                    trace.append({"step": "probe_401", "pk": pk, "bits": bits})
-                    continue
-                if r.status_code != 200:
-                    trace.append({"step": "probe_status", "pk": pk, "bits": bits,
-                                  "status": r.status_code})
-                    continue
-                if not r.content or r.content[:1] in (b"{", b"["):
-                    continue
-                trace.append({"step": "probe_200", "pk": pk, "bits": bits,
-                              "bytes": len(r.content)})
-                for field in _pb_fields(r.content) + [r.content]:
-                    url = _try_decrypt(field.decode("latin-1", "ignore"), aeskeys)
-                    if url:
-                        trace.append({"step": "decoded", "url": url[:90]})
-                        return url
+                u = _decode_with_js(ctx, body)
+                if u and u not in found:
+                    found.append(u)
+                    trace.append({"step": "decoded", "pi": idx, "url": u[:100]})
+            r2 = next((u for u in found if "r2.cloudflarestorage.com" in u), None)
+            if r2:
+                return r2, [u for u in found if u != r2]
+        # finished all payloads for this bits value
+
+    if found:
+        return found[0], found[1:]
     return None
 
 
@@ -473,6 +504,7 @@ def _drive_from_zt(html: str):
         u = re.sub(r"\.mp4(\?|$)", r"?ext=mp4\1", u)
         u = re.sub(r"\.mkv(\?|$)", r"?ext=mkv\1", u)
         u = u.replace("?ext=mp4?", "?ext=mp4&")
+        u = u.replace("?ext=mkv?", "?ext=mkv&")
     return u
 
 
@@ -484,12 +516,19 @@ def _api_of(page_url: str) -> str:
 
 async def resolve(client, zt_url: str, trace=None):
     trace = trace if trace is not None else []
-    html, src, tried = await _race(client, zt_url, lambda t: _drive_from_zt(t))
-    trace.append({"step": "zt", "source": src, "tried": tried, "bytes": len(html)})
+    try:
+        r0 = await fetch(client, zt_url, referer=BASE + "/", attempts=2)
+        html = r0.text
+    except Exception:
+        html = ""
     drive = _drive_from_zt(html)
     if not drive:
+        html, src, tried = await _race(client, zt_url, lambda t: _drive_from_zt(t))
+        trace.append({"step": "zt_race", "source": src, "tried": tried})
+        drive = _drive_from_zt(html)
+    if not drive:
         raise RuntimeError("no drive link on zt page")
-    trace.append({"step": "drive", "url": drive[:110]})
+    trace.append({"step": "drive", "url": drive[:120]})
 
     r = await fetch(client, drive, referer="https://drive3.csplayer2.space/")
     page_url, html = str(r.url), r.text
@@ -502,9 +541,14 @@ async def resolve(client, zt_url: str, trace=None):
     for hop in range(MAX_HOPS):
         trace.append({"step": "hop", "n": hop, "url": page_url[:110], "bytes": len(html)})
         if _payloads(html):
-            url = await _probe_page(client, page_url, html, trace)
-            if url:
-                return _clean_url(url), trace
+            got = await _probe_page(client, page_url, html, trace)
+            if got:
+                best, others = got
+                u, mirrors, safe = _clean_url(best)
+                merged = list(dict.fromkeys(list(mirrors) + [x for x in others if x != u]))
+                return (u, merged, safe), trace
+            # probe failed on this page: do NOT blindly loop forever without noting it
+            trace.append({"step": "probe_failed_on_page", "url": page_url[:90]})
         api = _api_of(page_url)
         try:
             ar = await fetch(client, api, referer=page_url, attempts=2,
@@ -519,11 +563,11 @@ async def resolve(client, zt_url: str, trace=None):
         except Exception:
             nxt = None
         if not nxt:
-            trace.append({"step": "api_empty", "status": ar.status_code})
+            trace.append({"step": "api_empty", "status": ar.status_code, "body": ar.text[:120]})
             break
         p = urlsplit(page_url)
-        page_url = nxt if nxt.startswith("http") else f"{p.scheme}://{p.netloc}{nxt}"
-        nr = await fetch(client, page_url, referer=page_url)
+        nxt_url = nxt if nxt.startswith("http") else f"{p.scheme}://{p.netloc}{nxt}"
+        nr = await fetch(client, nxt_url, referer=page_url)
         html = nr.text
         page_url = str(nr.url)
 
@@ -596,7 +640,7 @@ FORM_HTML = """<!doctype html><meta charset=utf-8>
 input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
 button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
 a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
-<h2>CineSubz API v8.7</h2>
+<h2>CineSubz API v8.8</h2>
 <p>මූවි පේජ් URL එක දාන්න:</p>
 <form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
 <p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
@@ -643,9 +687,10 @@ async def _dl_core(target: str, trace: int):
         return JSONResponse(status_code=400, content={"error": "unsupported host", "url": target})
 
     tried: list = []
+    html, source = "", ""
     if "/zt-links/" in target:
         links = [{"quality": _quality(target), "zt_page": target}]
-        html, source = "", "zt"
+        source = "zt"
     else:
         async with _new_client() as c:
             html, source, tried = await _race(c, target, lambda t: _zt_links(t))
@@ -711,4 +756,4 @@ async def download(url: Optional[str] = None, u: Optional[str] = None):
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "crypto": _AES, "time": int(time.time())}
+    return {"ok": True, "engine": "quickjs", "time": int(time.time())}
