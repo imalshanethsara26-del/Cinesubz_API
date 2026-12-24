@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.4  —  single file
+CineSubz API v8.5  —  single file
 movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
       -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
-Movie page: site serves a link-less lite page to datacenter IPs, so several
-sources (bot UA / plain headers / proxies) are raced and the first with links wins.
+Site serves link-less lite pages to datacenter IPs; every HTML hop is raced
+across transport profiles + proxies and the first usable response wins.
 Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
 Deps: fastapi uvicorn httpx cachetools pycryptodome
 """
 import os, re, json, time, hmac, random, base64, hashlib, asyncio
 from urllib.parse import quote, unquote, urlsplit
-from typing import Any, Optional
+from typing import Any, Optional, Callable
 
 import httpx
 from fastapi import FastAPI, Query
@@ -30,13 +30,12 @@ BASE = "https://cinesubz.net"
 HOSTS_OK = ("cinesubz.net", "cinesubz.lk", "cinesubz.co", "csplayer2.space")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-GOOGLEBOT = ("Mozilla/5.0 (compatible; Googlebot/2.1; "
-             "+http://www.google.com/bot.html)")
+GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 PLAIN = "curl/8.5.0"
 JINA = "https://r.jina.ai/"
 PROXIES = (
-    ("allorigins", "https://api.allorigins.win/raw?url="),
     ("codetabs", "https://api.codetabs.com/v1/proxy?quest="),
+    ("allorigins", "https://api.allorigins.win/raw?url="),
     ("corsproxy", "https://corsproxy.io/?url="),
 )
 
@@ -59,7 +58,7 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.4.0")
+app = FastAPI(title="CineSubz API", version="8.5.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -130,6 +129,65 @@ async def fetch(client, url, *, method="GET", referer=None, extra=None,
                 raise RuntimeError("network blocked by origin")
         return r
     raise RuntimeError(f"{method} {url} failed: {last}")
+
+
+# --------------------------------------------------------------------------- racing transport
+def _jobs(url: str):
+    p = urlsplit(url)
+    stamp = int(time.time() * 1000)
+    alt = (p.netloc.replace("cinesubz.net", "cinesubz.lk") if "cinesubz.net" in p.netloc
+           else p.netloc.replace("cinesubz.lk", "cinesubz.net"))
+    path = p.path + (f"?{p.query}" if p.query else "")
+    enc = quote(url, safe="")
+    jobs = [
+        ("plain", url, {"user-agent": PLAIN, "accept": "*/*",
+                        "accept-language": "en-US,en;q=0.9"}, True),
+        ("googlebot", url, {"user-agent": GOOGLEBOT}, True),
+        ("direct", url, {}, False),
+        ("nocache", f"{p.scheme}://{p.netloc}{path}?_={stamp}",
+         {"cache-control": "no-cache", "pragma": "no-cache"}, True),
+        ("althost", f"{p.scheme}://{alt}{path}?_={stamp}", {}, True),
+        ("jina", JINA + url, {"accept": "text/plain", "x-respond-with": "markdown"}, True),
+    ]
+    for name, base in PROXIES:
+        jobs.append((name, base + enc, {"accept": "*/*"}, True))
+    return jobs
+
+
+async def _candidate(client, url, headers, bare):
+    cl = _new_client(bare=True) if bare else client
+    try:
+        r = await fetch(cl, url, referer=BASE + "/", extra=headers, attempts=1)
+        return r.text
+    except Exception:
+        return ""
+    finally:
+        if bare:
+            await cl.aclose()
+
+
+async def _race(client, url, ok: Callable[[str], Any]):
+    """Fire every transport profile at once, return the first that passes `ok`."""
+    jobs = _jobs(url)
+    tasks = {asyncio.create_task(_candidate(client, u, h, b)): n for n, u, h, b in jobs}
+    tried, best = [], ("", "")
+    pending = set(tasks)
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for t in done:
+            name = tasks[t]
+            try:
+                text = t.result()
+            except Exception:
+                text = ""
+            tried.append({"source": name, "len": len(text)})
+            if text and ok(text):
+                for p in pending:
+                    p.cancel()
+                return text, name, tried
+            if len(text) > len(best[0]):
+                best = (text, name)
+    return best[0], best[1], tried
 
 
 # --------------------------------------------------------------------------- deobfuscation
@@ -387,10 +445,19 @@ async def _probe_page(client, page_url, html, trace):
 
 
 # --------------------------------------------------------------------------- resolver
+DRIVE_RE = re.compile(r'https://google\.com/server\d+(?:/1:)?/[^"\'\s<>]+')
+ZT_SELF = re.compile(r'<a[^>]+id=["\']link["\'][^>]+href=["\']([^"\']+)', re.I)
+ZT_SELF2 = re.compile(r'href=["\'](https://google\.com/server[^"\']+)', re.I)
+ZT_SELF3 = re.compile(r'(https://drive\d?\.csplayer2\.space/[^"\'\s<>]+)')
+
+
 def _drive_from_zt(html: str):
-    href = _first(r'<a[^>]+id=["\']link["\'][^>]+href=["\']([^"\']+)', html)
-    if not href:
-        href = _first(r'href=["\'](https://google\.com/server[^"\']+)', html)
+    href = None
+    for rx in (ZT_SELF, ZT_SELF2, ZT_SELF3):
+        m = rx.search(html or "")
+        if m:
+            href = m.group(1)
+            break
     if not href:
         return None
     u = href
@@ -409,14 +476,20 @@ def _api_of(page_url: str) -> str:
 
 async def resolve(client, zt_url: str, trace=None):
     trace = trace if trace is not None else []
-    r = await fetch(client, zt_url, referer=BASE + "/")
-    drive = _drive_from_zt(r.text)
+    html, src, tried = await _race(client, zt_url, lambda t: _drive_from_zt(t))
+    trace.append({"step": "zt", "source": src, "tried": tried, "bytes": len(html)})
+    drive = _drive_from_zt(html)
     if not drive:
         raise RuntimeError("no drive link on zt page")
     trace.append({"step": "drive", "url": drive[:110]})
 
     r = await fetch(client, drive, referer="https://drive3.csplayer2.space/")
     page_url, html = str(r.url), r.text
+    if not _payloads(html):
+        alt, src2, _ = await _race(client, page_url, lambda t: _payloads(t))
+        if alt:
+            html, page_url = alt, page_url
+            trace.append({"step": "landing_retry", "source": src2})
 
     for hop in range(MAX_HOPS):
         trace.append({"step": "hop", "n": hop, "url": page_url[:110], "bytes": len(html)})
@@ -498,57 +571,6 @@ def _zt_links(html: str):
     return out
 
 
-async def _candidate(client, url: str, headers: dict, bare: bool):
-    """One fetch attempt on a distinct transport profile."""
-    cl = _new_client(bare=True) if bare else client
-    try:
-        r = await fetch(cl, url, referer=BASE + "/", extra=headers, attempts=1)
-        return r.text
-    except Exception:
-        return ""
-    finally:
-        if bare:
-            await cl.aclose()
-
-
-async def _get_movie_html(client, url):
-    """Race many sources in parallel; first one with zt-links wins."""
-    p = urlsplit(url)
-    stamp = int(time.time() * 1000)
-    alt = (p.netloc.replace("cinesubz.net", "cinesubz.lk") if "cinesubz.net" in p.netloc
-           else p.netloc.replace("cinesubz.lk", "cinesubz.net"))
-    path = p.path + (f"?{p.query}" if p.query else "")
-    nocache_url = f"{p.scheme}://{p.netloc}{path}?_={stamp}"
-    enc = quote(url, safe="")
-
-    jobs = [
-        ("direct", url, {}, False),
-        ("googlebot", url, {"user-agent": GOOGLEBOT}, False),
-        ("googlebot-nocache", nocache_url, {"user-agent": GOOGLEBOT,
-                                            "cache-control": "no-cache"}, False),
-        ("plain", url, {"user-agent": PLAIN, "accept": "*/*",
-                        "accept-language": "en-US,en;q=0.9"}, True),
-        ("althost", f"{p.scheme}://{alt}{path}?_={stamp}", {}, False),
-        ("jina", JINA + url, {"accept": "text/plain", "x-respond-with": "markdown"}, True),
-    ]
-    for name, base in PROXIES:
-        jobs.append((name, base + enc, {"accept": "*/*"}, True))
-
-    results = await asyncio.gather(*(_candidate(client, u, h, b) for _, u, h, b in jobs))
-    tried = []
-    best = ("", [], "")
-    for (name, _, _, _), text in zip(jobs, results):
-        tried.append({"source": name, "len": len(text)})
-        if not text:
-            continue
-        links = _zt_links(text)
-        if links:
-            return text, links, name, tried
-        if len(text) > len(best[0]):
-            best = (text, links, name)
-    return best[0], best[1], best[2], tried
-
-
 def _title_of(html: str) -> str:
     return _strip(_first(r'<meta property="og:title" content="([^"]+)"', html) or
                   _first(r'^Title:\s*(.+)$', html) or
@@ -566,7 +588,7 @@ FORM_HTML = """<!doctype html><meta charset=utf-8>
 input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
 button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
 a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
-<h2>CineSubz API v8.4</h2>
+<h2>CineSubz API v8.5</h2>
 <p>මූවි පේජ් URL එක දාන්න:</p>
 <form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
 <p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
@@ -598,7 +620,8 @@ async def movie(url: Optional[str] = None, u: Optional[str] = None, link: Option
     if not target:
         return JSONResponse(status_code=400, content={"error": "url required"})
     async with _new_client() as c:
-        html, links, source, tried = await _get_movie_html(c, target)
+        html, source, tried = await _race(c, target, lambda t: _zt_links(t))
+    links = _zt_links(html)
     return {"status": bool(links), "movie": target, "title": _title_of(html),
             "poster": _poster_of(html), "count": len(links), "qualities": links,
             "source": source, "tried": tried, "html_len": len(html)}
@@ -617,7 +640,8 @@ async def _dl_core(target: str, trace: int):
         html, source = "", "zt"
     else:
         async with _new_client() as c:
-            html, links, source, tried = await _get_movie_html(c, target)
+            html, source, tried = await _race(c, target, lambda t: _zt_links(t))
+        links = _zt_links(html)
 
     if not links:
         snippet = ""
@@ -657,7 +681,7 @@ async def dl(url: Optional[str] = None, u: Optional[str] = None,
              link: Optional[str] = None, trace: int = 0):
     target = url or u or link
     if not target:
-        return HTMLResponse(FORM_HTML)
+        return HTMLForm = HTMLResponse(FORM_HTML)
     return await _dl_core(target, trace)
 
 
@@ -672,9 +696,9 @@ async def download(url: Optional[str] = None, u: Optional[str] = None):
     if not target:
         return JSONResponse(status_code=400, content={"error": "url required"})
     async with _new_client() as c:
-        r = await fetch(c, target, referer=BASE + "/")
-        drive = _drive_from_zt(r.text)
-    return {"url": drive, "direct": bool(drive)}
+        html, src, _ = await _race(c, target, lambda t: _drive_from_zt(t))
+        drive = _drive_from_zt(html)
+    return {"url": drive, "direct": bool(drive), "source": src}
 
 
 @app.get("/health")
