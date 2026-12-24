@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.5  —  single file
+CineSubz API v8.6  —  single file (app/main.py)
 movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
       -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
 Site serves link-less lite pages to datacenter IPs; every HTML hop is raced
 across transport profiles + proxies and the first usable response wins.
-Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
 Deps: fastapi uvicorn httpx cachetools pycryptodome
 """
 import os, re, json, time, hmac, random, base64, hashlib, asyncio
@@ -58,7 +57,7 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.5.0")
+app = FastAPI(title="CineSubz API", version="8.6.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -445,7 +444,6 @@ async def _probe_page(client, page_url, html, trace):
 
 
 # --------------------------------------------------------------------------- resolver
-DRIVE_RE = re.compile(r'https://google\.com/server\d+(?:/1:)?/[^"\'\s<>]+')
 ZT_SELF = re.compile(r'<a[^>]+id=["\']link["\'][^>]+href=["\']([^"\']+)', re.I)
 ZT_SELF2 = re.compile(r'href=["\'](https://google\.com/server[^"\']+)', re.I)
 ZT_SELF3 = re.compile(r'(https://drive\d?\.csplayer2\.space/[^"\'\s<>]+)')
@@ -488,7 +486,7 @@ async def resolve(client, zt_url: str, trace=None):
     if not _payloads(html):
         alt, src2, _ = await _race(client, page_url, lambda t: _payloads(t))
         if alt:
-            html, page_url = alt, page_url
+            html = alt
             trace.append({"step": "landing_retry", "source": src2})
 
     for hop in range(MAX_HOPS):
@@ -588,7 +586,7 @@ FORM_HTML = """<!doctype html><meta charset=utf-8>
 input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
 button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
 a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
-<h2>CineSubz API v8.5</h2>
+<h2>CineSubz API v8.6</h2>
 <p>මූවි පේජ් URL එක දාන්න:</p>
 <form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
 <p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
@@ -596,7 +594,7 @@ a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</styl
 
 @app.get("/", response_class=HTMLResponse)
 async def root():
-    return FORM_HTML
+    return HTMLResponse(FORM_HTML)
 
 
 @app.get("/search")
@@ -681,7 +679,7 @@ async def dl(url: Optional[str] = None, u: Optional[str] = None,
              link: Optional[str] = None, trace: int = 0):
     target = url or u or link
     if not target:
-        return HTMLForm = HTMLResponse(FORM_HTML)
+        return HTMLResponse(FORM_HTML)
     return await _dl_core(target, trace)
 
 
