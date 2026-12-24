@@ -1,5 +1,6 @@
 fastapi
 uvicorn[standard]
-httpx[http2]
+httpx
 cachetools
 pycryptodome
+quickjs>=1.19.4
