@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.6  —  single file (app/main.py)
+CineSubz API v8.7  —  single file (app/main.py)
 movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
       -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
-Site serves link-less lite pages to datacenter IPs; every HTML hop is raced
-across transport profiles + proxies and the first usable response wins.
 Deps: fastapi uvicorn httpx cachetools pycryptodome
 """
 import os, re, json, time, hmac, random, base64, hashlib, asyncio
@@ -57,7 +55,7 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.6.0")
+app = FastAPI(title="CineSubz API", version="8.7.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -166,7 +164,6 @@ async def _candidate(client, url, headers, bare):
 
 
 async def _race(client, url, ok: Callable[[str], Any]):
-    """Fire every transport profile at once, return the first that passes `ok`."""
     jobs = _jobs(url)
     tasks = {asyncio.create_task(_candidate(client, u, h, b)): n for n, u, h, b in jobs}
     tried, best = [], ("", "")
@@ -204,9 +201,13 @@ def _unescape(s: str) -> str:
 
 
 def _eval_expr(expr: str, arr: list, base: int):
+    """Evaluate the checksum expression with JS parseInt semantics."""
     def sub(m):
         i = int(m.group(1), 16) - base
-        return str(arr[i]) if 0 <= i < len(arr) else "0"
+        if not (0 <= i < len(arr)):
+            return "0"
+        mm = re.match(r"\s*(-?\d+)", arr[i] or "")
+        return mm.group(1) if mm else "0"
     s = re.sub(r"parseInt\(\w+\((0x[0-9a-fA-F]+)\)\)", sub, expr)
     s = s.replace("parseInt", "int")
     try:
@@ -216,9 +217,10 @@ def _eval_expr(expr: str, arr: list, base: int):
 
 
 def _resolve_array(js: str):
+    """Rebuild the rotated string table exactly like the page does."""
     m = re.search(r"function (\w+)\(\)\{const \w+=\[((?:'(?:[^'\\]|\\.)*'\s*,?\s*)+)\];", js, re.S)
     if not m:
-        return None, None
+        return None, None, False
     fn = m.group(1)
     arr = [_unescape(x) for x in re.findall(r"'((?:[^'\\]|\\.)*)'", m.group(2))]
     mb = re.search(r"=\w+-0x([0-9a-fA-F]+);", js[m.end():m.end() + 400])
@@ -226,25 +228,27 @@ def _resolve_array(js: str):
     tail = js[m.end():]
     mt = re.search(r"\(" + re.escape(fn) + r",(0x[0-9a-fA-F]+)\)\)", tail)
     mr = re.search(r"while\(!!\[\]\)\{try\{const \w+=([^;]+);if\(\w+===", tail)
-    if mt and mr:
-        target, expr = int(mt.group(1), 16), mr.group(1)
-        for _ in range(len(arr) + 4):
-            if _eval_expr(expr, arr, base) == target:
-                break
-            arr.append(arr.pop(0))
-    return arr, base
+    if not (mt and mr):
+        return arr, base, False
+    target, expr = int(mt.group(1), 16), mr.group(1)
+    for _ in range(len(arr) + 4):
+        if _eval_expr(expr, arr, base) == target:
+            return arr, base, True
+        arr.append(arr.pop(0))
+    return arr, base, False
 
 
 def _probe_keys(js: str):
-    arr, base = _resolve_array(js)
-    pk, xorkeys, aeskeys = None, [], []
+    arr, base, ok = _resolve_array(js)
+    pks, xorkeys, aeskeys = [], [], []
     if arr is not None and base is not None:
         m = re.search(r"csPk\s*=\s*\w+\((0x[0-9a-fA-F]+)\)", js)
         if m:
             i = int(m.group(1), 16) - base
-            if 0 <= i < len(arr):
-                pk = arr[i]
-                xorkeys = [arr[j] for j in range(max(0, i - 3), min(len(arr), i + 4))]
+            for off in (0, 1, -1, 2, -2):
+                j = i + off
+                if 0 <= j < len(arr) and arr[j] and arr[j] not in pks:
+                    pks.append(arr[j])
         m = re.search(r"_aa4abd1df7\(_d55720b6e3\([^)]*\),\w+\((0x[0-9a-fA-F]+)\)\)", js)
         if m:
             i = int(m.group(1), 16) - base
@@ -254,13 +258,13 @@ def _probe_keys(js: str):
     aeskeys = re.findall(r"decrypt\(\w+,'([A-Za-z0-9]{12,40})'\)", js)
     aeskeys += re.findall(r"decrypt\([^,']*,'([A-Za-z0-9]{12,40})'\)", js)
 
-    def uniq(seq):
+    def uniq(seq, cap):
         out = []
         for s in seq:
             if s and s not in out:
                 out.append(s)
-        return out
-    return pk, uniq(xorkeys)[:14], uniq(aeskeys)
+        return out[:cap]
+    return uniq(pks, 3), uniq(xorkeys, 14), uniq(aeskeys, 4), ok
 
 
 PAYLOAD_RE = re.compile(r"data\s*:\s*['\"]([0-9a-fA-F]{100,})['\"]")
@@ -276,7 +280,7 @@ def _payloads(html: str):
         p = p.lower()
         if len(p) % 2 == 0 and p not in out:
             out.append(p)
-    return out
+    return out[:10]
 
 
 # --------------------------------------------------------------------------- crypto
@@ -393,7 +397,7 @@ def _clean_url(u: str):
 
 
 # --------------------------------------------------------------------------- probe
-BITS = [0x98, 0x80, 0x18, 0x10, 0x08, 0x00, 0x99, 0x9A, 0x9C, 0x90, 0x1A, 0x01]
+BITS = [0x98, 0x80, 0x18, 0x00, 0x10, 0x08]
 
 
 def _probe_header(bits: int, pk: str) -> str:
@@ -404,49 +408,53 @@ def _probe_header(bits: int, pk: str) -> str:
 
 
 async def _probe_page(client, page_url, html, trace):
-    pk, xorkeys, aeskeys = _probe_keys(html)
+    pks, xorkeys, aeskeys, rot_ok = _probe_keys(html)
     payloads = _payloads(html)
-    trace.append({"step": "probe_scan", "csPk": pk, "payloads": len(payloads),
-                  "xor_keys": len(xorkeys), "aes_keys": len(aeskeys)})
-    if not pk or not payloads:
+    trace.append({"step": "probe_scan", "pks": pks, "rot_ok": rot_ok,
+                  "payloads": len(payloads), "xor_keys": len(xorkeys),
+                  "aes_keys": len(aeskeys)})
+    if not pks or not payloads:
         return None
     aeskeys = aeskeys or ["NMa97nmUu1C4PE04H6n7rSCk"]
 
     origin = f"{urlsplit(page_url).scheme}://{urlsplit(page_url).netloc}"
-    for bits in BITS:
-        for p in payloads:
-            hdr = _probe_header(bits, pk)
-            try:
-                r = await fetch(
-                    client, page_url, method="POST", referer=page_url, attempts=2,
-                    extra={"content-type": "application/octet-stream", "x-cs-t": hdr,
-                           "origin": origin, "accept": "*/*",
-                           "sec-fetch-dest": "empty", "sec-fetch-mode": "cors"},
-                    data=bytes.fromhex(p))
-            except Exception as e:
-                trace.append({"step": "probe_err", "bits": bits, "err": str(e)})
-                continue
-            if r.status_code == 401:
-                trace.append({"step": "probe_401", "bits": bits})
-                continue
-            if r.status_code != 200:
-                trace.append({"step": "probe_status", "bits": bits, "status": r.status_code})
-                continue
-            if not r.content or r.content[:1] in (b"{", b"["):
-                continue
-            trace.append({"step": "probe_200", "bits": bits, "bytes": len(r.content)})
-            for field in _pb_fields(r.content) + [r.content]:
-                url = _try_decrypt(field.decode("latin-1", "ignore"), aeskeys)
-                if url:
-                    trace.append({"step": "decoded", "url": url[:90]})
-                    return url
+    for pk in pks:
+        for bits in BITS:
+            for p in payloads:
+                hdr = _probe_header(bits, pk)
+                try:
+                    r = await fetch(
+                        client, page_url, method="POST", referer=page_url, attempts=2,
+                        extra={"content-type": "application/octet-stream", "x-cs-t": hdr,
+                               "origin": origin, "accept": "*/*",
+                               "sec-fetch-dest": "empty", "sec-fetch-mode": "cors"},
+                        data=bytes.fromhex(p))
+                except Exception as e:
+                    trace.append({"step": "probe_err", "pk": pk, "bits": bits, "err": str(e)})
+                    continue
+                if r.status_code == 401:
+                    trace.append({"step": "probe_401", "pk": pk, "bits": bits})
+                    continue
+                if r.status_code != 200:
+                    trace.append({"step": "probe_status", "pk": pk, "bits": bits,
+                                  "status": r.status_code})
+                    continue
+                if not r.content or r.content[:1] in (b"{", b"["):
+                    continue
+                trace.append({"step": "probe_200", "pk": pk, "bits": bits,
+                              "bytes": len(r.content)})
+                for field in _pb_fields(r.content) + [r.content]:
+                    url = _try_decrypt(field.decode("latin-1", "ignore"), aeskeys)
+                    if url:
+                        trace.append({"step": "decoded", "url": url[:90]})
+                        return url
     return None
 
 
 # --------------------------------------------------------------------------- resolver
 ZT_SELF = re.compile(r'<a[^>]+id=["\']link["\'][^>]+href=["\']([^"\']+)', re.I)
 ZT_SELF2 = re.compile(r'href=["\'](https://google\.com/server[^"\']+)', re.I)
-ZT_SELF3 = re.compile(r'(https://drive\d?\.csplayer2\.space/[^"\'\s<>]+)')
+ZT_SELF3 = re.compile(r'(https://drive\d?\.csplayer2\.space/[^"\'\s<>\)\]\},]+)')
 
 
 def _drive_from_zt(html: str):
@@ -458,12 +466,14 @@ def _drive_from_zt(html: str):
             break
     if not href:
         return None
-    u = href
+    u = href.strip().rstrip(")』],.")
     u = re.sub(r"^https://google\.com/server(\d+)(?:/1:)?/",
                r"https://drive3.csplayer2.space/server\1/", u)
-    u = re.sub(r"\.mp4(\?|$)", r"?ext=mp4\1", u)
-    u = re.sub(r"\.mkv(\?|$)", r"?ext=mkv\1", u)
-    return u.replace("?ext=mp4?", "?ext=mp4&")
+    if "ext=" not in u:
+        u = re.sub(r"\.mp4(\?|$)", r"?ext=mp4\1", u)
+        u = re.sub(r"\.mkv(\?|$)", r"?ext=mkv\1", u)
+        u = u.replace("?ext=mp4?", "?ext=mp4&")
+    return u
 
 
 def _api_of(page_url: str) -> str:
@@ -586,7 +596,7 @@ FORM_HTML = """<!doctype html><meta charset=utf-8>
 input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
 button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
 a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
-<h2>CineSubz API v8.6</h2>
+<h2>CineSubz API v8.7</h2>
 <p>මූවි පේජ් URL එක දාන්න:</p>
 <form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
 <p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
