@@ -3,4 +3,5 @@ uvicorn[standard]
 httpx
 cachetools
 pycryptodome
+beautifulsoup4
 quickjs>=1.19.4
