@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.0  —  single file
+CineSubz API v8.1  —  single file
 Chain: movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
        -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
 Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
@@ -8,12 +8,12 @@ Deps: fastapi uvicorn httpx cachetools pycryptodome
 """
 import os, re, json, time, hmac, random, base64, hashlib, asyncio
 from urllib.parse import quote, unquote, urlsplit
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from cachetools import TTLCache
 
 try:
@@ -48,7 +48,7 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.0.0")
+app = FastAPI(title="CineSubz API", version="8.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -80,6 +80,15 @@ def _strip(s: str) -> str:
 def _quality(blob: str) -> str:
     m = re.search(r"(\d{3,4})\s*p\b", blob, re.I)
     return f"{m.group(1)}p" if m else ""
+
+
+def _norm_url(u: str) -> str:
+    u = unquote(u.strip())
+    if not u:
+        return u
+    if not re.match(r"^https?://", u, re.I):
+        u = "https://" + u.lstrip("/")
+    return u
 
 
 async def fetch(client, url, *, method="GET", referer=None, extra=None,
@@ -275,16 +284,15 @@ def _openssl(data: bytes, password: bytes):
         return None
 
 
-def _try_decrypt(candidate: str, aeskeys) -> str | None:
+def _try_decrypt(candidate: str, aeskeys) -> Optional[str]:
     """candidate = hex (mangled) or plain base64 blob."""
+    if not candidate:
+        return None
     variants = []
-    if re.fullmatch(r"[0-9a-fA-F]+", candidate or ""):
+    if re.fullmatch(r"[0-9a-fA-F]{60,}", candidate):
         variants.append(("hex", candidate))
-    if "U2FsdGVkX1" in (candidate or ""):
+    if "U2FsdGVkX1" in candidate:
         variants.append(("b64", candidate[candidate.index("U2FsdGVkX1"):]))
-    for kind, val in variants:
-        for xk in aeskeys[:0] or [None]:
-            pass
     for kind, val in variants:
         for xk in (aeskeys if kind == "hex" else [None]):
             body = _unmangle(val, xk) if xk else val
@@ -292,7 +300,7 @@ def _try_decrypt(candidate: str, aeskeys) -> str | None:
                 raw = base64.b64decode(body, validate=False)
             except Exception:
                 continue
-            for ak in (aeskeys if kind == "b64" else aeskeys):
+            for ak in aeskeys:
                 pt = _openssl(raw, ak.encode())
                 if not pt:
                     continue
@@ -481,10 +489,21 @@ async def _movie_meta(client, url):
 
 
 # --------------------------------------------------------------------------- endpoints
-@app.get("/")
+FORM_HTML = """<!doctype html><meta charset=utf-8>
+<title>CineSubz API</title>
+<style>body{background:#0a0a0a;color:#eee;font:16px system-ui;padding:40px;max-width:640px;margin:auto}
+input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
+button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
+a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
+<h2>CineSubz API v8.1</h2>
+<p>මූවි පේජ් URL එක දාන්න:</p>
+<form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
+<p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
+
+
+@app.get("/", response_class=HTMLResponse)
 async def root():
-    return {"name": "CineSubz API", "version": "8.0.0",
-            "endpoints": ["/search?q=", "/latest", "/movie?url=", "/dl?url=&trace=1"]}
+    return FORM_HTML
 
 
 @app.get("/search")
@@ -503,26 +522,37 @@ async def latest(page: int = 1):
 
 
 @app.get("/movie")
-async def movie(url: str = Query(...)):
+async def movie(url: Optional[str] = None, u: Optional[str] = None, link: Optional[str] = None):
+    target = _norm_url(url or u or link or "")
+    if not target:
+        return JSONResponse(status_code=400, content={"error": "url required"})
     async with _new_client() as c:
-        _, meta = await _movie_meta(c, url)
-        r = await fetch(c, url, referer=BASE + "/")
+        _, meta = await _movie_meta(c, target)
+        r = await fetch(c, target, referer=BASE + "/")
         links = _zt_links(r.text)
-    return {"status": bool(links), "movie": url, **meta,
+    return {"status": bool(links), "movie": target, **meta,
             "count": len(links), "qualities": links}
 
 
-@app.get("/dl")
-async def dl(url: str = Query(...), trace: int = 0):
-    async with _new_client() as c:
-        _, meta = await _movie_meta(c, url)
-    links = []
-    async with _new_client() as c:
-        r = await fetch(c, url, referer=BASE + "/")
-        links = _zt_links(r.text)
+async def _dl_core(target: str, trace: int):
+    target = _norm_url(target)
+    if not target:
+        return JSONResponse(status_code=400, content={"error": "url required"})
+    if not _host_ok(target):
+        return JSONResponse(status_code=400, content={"error": "unsupported host", "url": target})
+
+    if "/zt-links/" in target:
+        links = [{"quality": _quality(target), "zt_page": target}]
+        meta = {"title": "", "poster": ""}
+    else:
+        async with _new_client() as c:
+            _, meta = await _movie_meta(c, target)
+            r = await fetch(c, target, referer=BASE + "/")
+            links = _zt_links(r.text)
     if not links:
         return JSONResponse(status_code=404,
-                            content={"status": False, "error": "no zt-links on page"})
+                            content={"status": False, "movie": target,
+                                     "error": "no zt-links on page"})
 
     async def one(item):
         zt = item["zt_page"]
@@ -542,15 +572,32 @@ async def dl(url: str = Query(...), trace: int = 0):
     results = await asyncio.gather(*(one(i) for i in links))
     ok = [x for x in results if x.get("url")]
     bad = [x for x in results if not x.get("url")]
-    return {"status": bool(ok), "movie": url, **meta, "count": len(ok),
+    return {"status": bool(ok), "movie": target, **meta, "count": len(ok),
             "downloads": ok, "failed": bad,
             "fallback_links": [i["zt_page"] for i in links]}
 
 
+@app.get("/dl")
+async def dl(url: Optional[str] = None, u: Optional[str] = None,
+             link: Optional[str] = None, trace: int = 0):
+    target = url or u or link
+    if not target:
+        return HTMLResponse(FORM_HTML)
+    return await _dl_core(target, trace)
+
+
+@app.get("/dl/{full:path}")
+async def dl_path(full: str, trace: int = 0):
+    return await _dl_core(full, trace)
+
+
 @app.get("/download")
-async def download(url: str = Query(...)):
+async def download(url: Optional[str] = None, u: Optional[str] = None):
+    target = _norm_url(url or u or "")
+    if not target:
+        return JSONResponse(status_code=400, content={"error": "url required"})
     async with _new_client() as c:
-        r = await fetch(c, url, referer=BASE + "/")
+        r = await fetch(c, target, referer=BASE + "/")
         drive = _drive_from_zt(r.text)
     return {"url": drive, "direct": bool(drive)}
 
