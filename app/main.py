@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.1  —  single file
-Chain: movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
-       -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
+CineSubz API v8.2  —  single file
+movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
+      -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
 Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
 Deps: fastapi uvicorn httpx cachetools pycryptodome
 """
@@ -28,18 +28,20 @@ BASE = "https://cinesubz.net"
 HOSTS_OK = ("cinesubz.net", "cinesubz.lk", "cinesubz.co", "csplayer2.space")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+UA_SAFARI = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+             "(KHTML, like Gecko) Version/17.4 Safari/605.1.15")
 
 BASE_HEADERS = {
     "user-agent": UA,
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "accept-language": "en-US,en;q=0.9",
+    "accept-language": "en-US,en;q=0.9,si;q=0.8",
     "accept-encoding": "gzip, deflate, br",
     "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "document",
     "sec-fetch-mode": "navigate",
-    "sec-fetch-site": "cross-site",
+    "sec-fetch-site": "same-origin",
     "sec-fetch-user": "?1",
     "upgrade-insecure-requests": "1",
 }
@@ -48,7 +50,7 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.1.0")
+app = FastAPI(title="CineSubz API", version="8.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -78,12 +80,12 @@ def _strip(s: str) -> str:
 
 
 def _quality(blob: str) -> str:
-    m = re.search(r"(\d{3,4})\s*p\b", blob, re.I)
+    m = re.search(r"(\d{3,4})\s*p\b", blob or "", re.I)
     return f"{m.group(1)}p" if m else ""
 
 
 def _norm_url(u: str) -> str:
-    u = unquote(u.strip())
+    u = unquote((u or "").strip())
     if not u:
         return u
     if not re.match(r"^https?://", u, re.I):
@@ -285,7 +287,6 @@ def _openssl(data: bytes, password: bytes):
 
 
 def _try_decrypt(candidate: str, aeskeys) -> Optional[str]:
-    """candidate = hex (mangled) or plain base64 blob."""
     if not candidate:
         return None
     variants = []
@@ -466,24 +467,66 @@ def _cards(html: str):
     return out
 
 
+ZT_HREF = re.compile(r'<a[^>]+href=["\']([^"\']*?/zt-links/[^"\']+)["\'][^>]*>(.*?)</a>', re.S | re.I)
+ZT_ANY = re.compile(r'(?:https?://[^"\'\s<>]+)?/zt-links/([A-Za-z0-9]{4,})/?', re.I)
+
+
 def _zt_links(html: str):
-    out = []
-    for m in re.finditer(r'<a[^>]+href=["\']([^"\']*?/zt-links/[^"\']+)["\'][^>]*>(.*?)</a>',
-                         html, re.S | re.I):
+    """Find zt-links pages + their quality, tolerant of markup changes."""
+    out, seen = [], set()
+
+    for m in ZT_HREF.finditer(html):
         href, inner = m.group(1), _strip(m.group(2))
-        out.append({"quality": _quality(href + " " + inner), "zt_page": href})
+        q = _quality(inner) or _quality(html[max(0, m.start() - 260):m.start()])
+        if href not in seen:
+            seen.add(href)
+            out.append({"quality": q, "zt_page": href})
+
     if not out:
-        for href in re.findall(r'(https?://[^"\'\s]+/zt-links/[^"\'\s]+)', html):
-            out.append({"quality": _quality(href), "zt_page": href})
+        for m in ZT_ANY.finditer(html):
+            slug = m.group(1)
+            url = f"{BASE}/zt-links/{slug}/"
+            if url in seen:
+                continue
+            seen.add(url)
+            out.append({"quality": _quality(html[max(0, m.start() - 260):m.start() + 60]),
+                        "zt_page": url})
     return out
 
 
+async def _get_movie_html(client, url):
+    """Fetch the movie page, defeating bad cache variants."""
+    p = urlsplit(url)
+    alt_host = p.netloc.replace("cinesubz.net", "cinesubz.lk") if "cinesubz.net" in p.netloc \
+        else p.netloc.replace("cinesubz.lk", "cinesubz.net")
+    path = p.path + (f"?{p.query}" if p.query else "")
+    tries = [
+        (url, {}),
+        (f"{p.scheme}://{p.netloc}{path}?_={int(time.time() * 1000)}", {}),
+        (f"{p.scheme}://{alt_host}{path}?_={int(time.time() * 1000)}", {}),
+        (url, {"user-agent": UA_SAFARI,
+               "sec-ch-ua": '"Safari";v="17", "Not_A Brand";v="24"',
+               "sec-ch-ua-platform": '"macOS"'}),
+    ]
+    best = ("", [])
+    for target, extra in tries:
+        try:
+            r = await fetch(client, target, referer=BASE + "/", extra=extra)
+        except Exception:
+            continue
+        links = _zt_links(r.text)
+        if links:
+            return r.text, links
+        if len(r.text) > len(best[0]):
+            best = (r.text, links)
+    return best[0], best[1]
+
+
 async def _movie_meta(client, url):
-    r = await fetch(client, url, referer=BASE + "/")
-    html = r.text
+    html, _ = await _get_movie_html(client, url)
     return html, {
-        "title": _strip(_first(r'<h1[^>]*>(.*?)</h1>', html) or
-                        _first(r'<meta property="og:title" content="([^"]+)"', html) or ""),
+        "title": _strip(_first(r'<meta property="og:title" content="([^"]+)"', html) or
+                        _first(r'<h1[^>]*>(.*?)</h1>', html) or ""),
         "poster": _first(r'<meta property="og:image" content="([^"]+)"', html) or "",
     }
 
@@ -495,7 +538,7 @@ FORM_HTML = """<!doctype html><meta charset=utf-8>
 input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
 button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
 a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
-<h2>CineSubz API v8.1</h2>
+<h2>CineSubz API v8.2</h2>
 <p>මූවි පේජ් URL එක දාන්න:</p>
 <form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
 <p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
@@ -527,11 +570,11 @@ async def movie(url: Optional[str] = None, u: Optional[str] = None, link: Option
     if not target:
         return JSONResponse(status_code=400, content={"error": "url required"})
     async with _new_client() as c:
-        _, meta = await _movie_meta(c, target)
-        r = await fetch(c, target, referer=BASE + "/")
-        links = _zt_links(r.text)
+        html, meta = await _movie_meta(c, target)
+        links = _zt_links(html)
     return {"status": bool(links), "movie": target, **meta,
-            "count": len(links), "qualities": links}
+            "count": len(links), "qualities": links,
+            "html_len": len(html), "links_section": "/zt-links/" in html}
 
 
 async def _dl_core(target: str, trace: int):
@@ -544,15 +587,21 @@ async def _dl_core(target: str, trace: int):
     if "/zt-links/" in target:
         links = [{"quality": _quality(target), "zt_page": target}]
         meta = {"title": "", "poster": ""}
+        html_len = 0
     else:
         async with _new_client() as c:
-            _, meta = await _movie_meta(c, target)
-            r = await fetch(c, target, referer=BASE + "/")
-            links = _zt_links(r.text)
+            html, meta = await _movie_meta(c, target)
+            links = _zt_links(html)
+        html_len = len(html)
+
     if not links:
-        return JSONResponse(status_code=404,
-                            content={"status": False, "movie": target,
-                                     "error": "no zt-links on page"})
+        snippet = ""
+        m = re.search(r'id="links"', html or "")
+        if m:
+            snippet = re.sub(r"\s+", " ", (html or "")[m.start():m.start() + 300])
+        return JSONResponse(status_code=404, content={
+            "status": False, "movie": target, "error": "no zt-links on page",
+            "html_len": html_len, "snippet": snippet})
 
     async def one(item):
         zt = item["zt_page"]
