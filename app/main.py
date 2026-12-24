@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-CineSubz API v8.2  —  single file
+CineSubz API v8.3  —  single file
 movie -> /zt-links -> drive3/4 landing -> /api/download-data -> landing(2)
       -> CS probe (X-CS-T = bits.ms.HMAC) -> protobuf -> unmangle -> AES -> R2 URL
+Movie page has a lite variant with no links -> proxy fallbacks (r.jina.ai / allorigins).
 Run:  uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
 Deps: fastapi uvicorn httpx cachetools pycryptodome
 """
@@ -30,6 +31,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 UA_SAFARI = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
              "(KHTML, like Gecko) Version/17.4 Safari/605.1.15")
+JINA = "https://r.jina.ai/"
+ALLORIGINS = "https://api.allorigins.win/raw?url="
 
 BASE_HEADERS = {
     "user-agent": UA,
@@ -50,14 +53,14 @@ MAX_HOPS = 3
 CACHE: TTLCache = TTLCache(maxsize=256, ttl=1200)
 LOCKS: dict[str, asyncio.Lock] = {}
 
-app = FastAPI(title="CineSubz API", version="8.2.0")
+app = FastAPI(title="CineSubz API", version="8.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 # --------------------------------------------------------------------------- utils
 def _new_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        follow_redirects=True, timeout=httpx.Timeout(30.0, connect=15.0),
+        follow_redirects=True, timeout=httpx.Timeout(45.0, connect=15.0),
         http2=True, headers=BASE_HEADERS, limits=httpx.Limits(max_connections=20),
     )
 
@@ -468,67 +471,70 @@ def _cards(html: str):
 
 
 ZT_HREF = re.compile(r'<a[^>]+href=["\']([^"\']*?/zt-links/[^"\']+)["\'][^>]*>(.*?)</a>', re.S | re.I)
-ZT_ANY = re.compile(r'(?:https?://[^"\'\s<>]+)?/zt-links/([A-Za-z0-9]{4,})/?', re.I)
+ZT_ANY = re.compile(r'(?:https?://[^"\'\s<>()\]]+)?/zt-links/([A-Za-z0-9]{4,})/?', re.I)
 
 
 def _zt_links(html: str):
-    """Find zt-links pages + their quality, tolerant of markup changes."""
+    """Find zt-links pages + quality. Works on HTML and on markdown."""
     out, seen = [], set()
-
     for m in ZT_HREF.finditer(html):
         href, inner = m.group(1), _strip(m.group(2))
-        q = _quality(inner) or _quality(html[max(0, m.start() - 260):m.start()])
+        q = _quality(inner) or _quality(html[max(0, m.start() - 300):m.start()])
         if href not in seen:
             seen.add(href)
             out.append({"quality": q, "zt_page": href})
-
     if not out:
         for m in ZT_ANY.finditer(html):
-            slug = m.group(1)
-            url = f"{BASE}/zt-links/{slug}/"
+            url = f"{BASE}/zt-links/{m.group(1)}/"
             if url in seen:
                 continue
             seen.add(url)
-            out.append({"quality": _quality(html[max(0, m.start() - 260):m.start() + 60]),
+            out.append({"quality": _quality(html[max(0, m.start() - 300):m.start() + 40]),
                         "zt_page": url})
     return out
 
 
 async def _get_movie_html(client, url):
-    """Fetch the movie page, defeating bad cache variants."""
+    """Fetch the movie page. Direct first, then proxies (site serves a lite
+    variant with no links to datacenter IPs)."""
     p = urlsplit(url)
-    alt_host = p.netloc.replace("cinesubz.net", "cinesubz.lk") if "cinesubz.net" in p.netloc \
-        else p.netloc.replace("cinesubz.lk", "cinesubz.net")
     path = p.path + (f"?{p.query}" if p.query else "")
-    tries = [
-        (url, {}),
-        (f"{p.scheme}://{p.netloc}{path}?_={int(time.time() * 1000)}", {}),
-        (f"{p.scheme}://{alt_host}{path}?_={int(time.time() * 1000)}", {}),
+    alt = (p.netloc.replace("cinesubz.net", "cinesubz.lk") if "cinesubz.net" in p.netloc
+           else p.netloc.replace("cinesubz.lk", "cinesubz.net"))
+    stamp = int(time.time() * 1000)
+    cands = [
+        (url, {}, "direct"),
+        (f"{p.scheme}://{p.netloc}{path}?_={stamp}",
+         {"cache-control": "no-cache", "pragma": "no-cache"}, "nocache"),
+        (f"{p.scheme}://{alt}{path}?_={stamp}", {}, "althost"),
+        (JINA + url, {"accept": "text/plain", "x-return-format": "markdown"}, "jina"),
+        (ALLORIGINS + quote(url, safe=""), {}, "allorigins"),
         (url, {"user-agent": UA_SAFARI,
                "sec-ch-ua": '"Safari";v="17", "Not_A Brand";v="24"',
-               "sec-ch-ua-platform": '"macOS"'}),
+               "sec-ch-ua-platform": '"macOS"'}, "safari"),
     ]
-    best = ("", [])
-    for target, extra in tries:
+    best = ("", [], "")
+    for target, extra, tag in cands:
         try:
-            r = await fetch(client, target, referer=BASE + "/", extra=extra)
+            r = await fetch(client, target, referer=BASE + "/", extra=extra, attempts=2)
         except Exception:
             continue
         links = _zt_links(r.text)
         if links:
-            return r.text, links
+            return r.text, links, tag
         if len(r.text) > len(best[0]):
-            best = (r.text, links)
-    return best[0], best[1]
+            best = (r.text, links, tag)
+    return best
 
 
-async def _movie_meta(client, url):
-    html, _ = await _get_movie_html(client, url)
-    return html, {
-        "title": _strip(_first(r'<meta property="og:title" content="([^"]+)"', html) or
-                        _first(r'<h1[^>]*>(.*?)</h1>', html) or ""),
-        "poster": _first(r'<meta property="og:image" content="([^"]+)"', html) or "",
-    }
+def _title_of(html: str) -> str:
+    return _strip(_first(r'<meta property="og:title" content="([^"]+)"', html) or
+                  _first(r'^Title:\s*(.+)$', html) or
+                  _first(r'<h1[^>]*>(.*?)</h1>', html) or "")
+
+
+def _poster_of(html: str) -> str:
+    return _first(r'<meta property="og:image" content="([^"]+)"', html) or ""
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -538,7 +544,7 @@ FORM_HTML = """<!doctype html><meta charset=utf-8>
 input{width:100%;padding:12px;border-radius:8px;border:1px solid #333;background:#141414;color:#fff}
 button{margin-top:12px;padding:12px 22px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer}
 a{color:#ef4444}code{background:#1a1a1a;padding:2px 6px;border-radius:4px}</style>
-<h2>CineSubz API v8.2</h2>
+<h2>CineSubz API v8.3</h2>
 <p>මූවි පේජ් URL එක දාන්න:</p>
 <form action="/dl" method="get"><input name="url" placeholder="https://cinesubz.net/movies/..." autofocus><button>Get links</button></form>
 <p style="margin-top:24px;font-size:13px;color:#888">වෙනත්: <code>/search?q=</code> · <code>/latest</code> · <code>/movie?url=</code> · <code>/dl?url=&amp;trace=1</code></p>"""
@@ -570,11 +576,10 @@ async def movie(url: Optional[str] = None, u: Optional[str] = None, link: Option
     if not target:
         return JSONResponse(status_code=400, content={"error": "url required"})
     async with _new_client() as c:
-        html, meta = await _movie_meta(c, target)
-        links = _zt_links(html)
-    return {"status": bool(links), "movie": target, **meta,
-            "count": len(links), "qualities": links,
-            "html_len": len(html), "links_section": "/zt-links/" in html}
+        html, links, source = await _get_movie_html(c, target)
+    return {"status": bool(links), "movie": target, "title": _title_of(html),
+            "poster": _poster_of(html), "count": len(links), "qualities": links,
+            "source": source, "html_len": len(html)}
 
 
 async def _dl_core(target: str, trace: int):
@@ -584,24 +589,22 @@ async def _dl_core(target: str, trace: int):
     if not _host_ok(target):
         return JSONResponse(status_code=400, content={"error": "unsupported host", "url": target})
 
+    source = "zt"
     if "/zt-links/" in target:
         links = [{"quality": _quality(target), "zt_page": target}]
-        meta = {"title": "", "poster": ""}
-        html_len = 0
+        html = ""
     else:
         async with _new_client() as c:
-            html, meta = await _movie_meta(c, target)
-            links = _zt_links(html)
-        html_len = len(html)
+            html, links, source = await _get_movie_html(c, target)
 
     if not links:
         snippet = ""
-        m = re.search(r'id="links"', html or "")
+        m = re.search(r"Links", html or "")
         if m:
             snippet = re.sub(r"\s+", " ", (html or "")[m.start():m.start() + 300])
         return JSONResponse(status_code=404, content={
             "status": False, "movie": target, "error": "no zt-links on page",
-            "html_len": html_len, "snippet": snippet})
+            "source": source, "html_len": len(html), "snippet": snippet})
 
     async def one(item):
         zt = item["zt_page"]
@@ -621,7 +624,8 @@ async def _dl_core(target: str, trace: int):
     results = await asyncio.gather(*(one(i) for i in links))
     ok = [x for x in results if x.get("url")]
     bad = [x for x in results if not x.get("url")]
-    return {"status": bool(ok), "movie": target, **meta, "count": len(ok),
+    return {"status": bool(ok), "movie": target, "title": _title_of(html),
+            "poster": _poster_of(html), "source": source, "count": len(ok),
             "downloads": ok, "failed": bad,
             "fallback_links": [i["zt_page"] for i in links]}
 
